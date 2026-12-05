@@ -38,7 +38,7 @@ Preferences parse(std::string_view input, Language language) {
         input.remove_prefix(end == input.npos ? input.size() : end + 1);
         if (line.empty() || line.starts_with(';') || line.starts_with('#')) continue;
         if (line.starts_with('[')) {
-            section = line.ends_with(']') ? line.substr(1, line.size() - 2) : std::string_view{};
+            section = line.ends_with(']') ? line : std::string_view{};
             continue;
         }
         const auto equal = line.find('=');

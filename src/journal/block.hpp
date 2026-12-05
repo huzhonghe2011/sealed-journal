@@ -7,6 +7,7 @@ constexpr uint32_t header_size = 52, prefix_size = 156, payload_overhead = 24;
 constexpr uint32_t min_record = prefix_size + payload_overhead + 1 + tag_size + 32;
 constexpr uint32_t max_record = min_record - 1 + max_text;
 struct LinkError : FormatError { using FormatError::FormatError; };
+struct EntryAuthentication : FormatError { using FormatError::FormatError; };
 struct HashError : FormatError { using FormatError::FormatError; };
 struct Stamp { uint64_t utc; int32_t offset_minutes; }; // Windows FILETIME, minutes east of UTC
 struct Entry {
@@ -23,5 +24,5 @@ Bytes make_block(const PublicKey&, const Hash& previous, Stamp, View text);
 Block parse_block(View record, const Hash& previous);
 Entry open_entry(const PublicKey&, View private_key, const Block&);
 Stamp current_stamp();
-std::wstring display_stamp(Stamp);
+Secret display_stamp(Stamp);
 } // namespace ej

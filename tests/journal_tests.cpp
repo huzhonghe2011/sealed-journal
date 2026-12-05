@@ -14,7 +14,7 @@ void validate_chain_cases(const Path& dir, const Bytes& valid) {
     const auto third = second + record_size(View(valid).subspan(second));
     auto verify = [&](Bytes damaged, Integrity expected, uint64_t count) {
         overwrite_fixture(file, damaged);
-        Journal j(dir);
+        Journal j(dir, dir.parent_path() / L"test-history");
         auto result = j.verify();
         check(result.status == expected && result.prefix.count == count, "Wrong verification classification.");
         if (expected != Integrity::valid) {
@@ -53,8 +53,8 @@ void journal_tests(const Path& root) {
     rejects<FormatError>([&]{ Journal::create(dir,b); }, "Existing journal overwritten.");
     Bytes valid;
     {
-        Journal j(dir);
-        rejects<Error>([&]{ Journal duplicate(dir); }, "Allowed two writer sessions.");
+        Journal j(dir, dir.parent_path() / L"test-history");
+        rejects<Error>([&]{ Journal duplicate(dir, root / L"test-history"); }, "Allowed two writer sessions.");
         check(j.verify().status == Integrity::valid && j.verify().prefix.count == 0, "Empty journal rejected.");
         for (auto msg : {"first synthetic entry", "second synthetic entry", "third synthetic entry"})
             j.append(ascii(msg), sample_time);
@@ -103,7 +103,7 @@ void journal_tests(const Path& root) {
     auto foreign = generate_keys(a);
     overwrite_fixture(keys, encode_keys(foreign));
     {
-        Journal j(dir);
+        Journal j(dir, dir.parent_path() / L"test-history");
         check(j.verify().status == Integrity::valid, "Public verification depended on keys.");
         rejects<FormatError>([&]{ j.append(ascii("fixture"),sample_time); }, "Mismatched key file accepted.");
         check(valid == snapshot(dat), "Mismatched append changed data.");
@@ -112,12 +112,12 @@ void journal_tests(const Path& root) {
 }
 void produce_interop(const Path& dir) {
     Journal::create(dir, ascii("cross-architecture test fixture"));
-    Journal j(dir);
+    Journal j(dir, dir.parent_path() / L"test-history");
     auto text = from_wide(L"架构互读\U0001F4D6");
     j.append(text.view(), sample_time);
 }
 void consume_interop(const Path& dir) {
-    Journal j(dir);
+    Journal j(dir, dir.parent_path() / L"test-history");
     auto report = j.verify();
     check(report.status == Integrity::valid && report.prefix.count == 1, "Cross-target verify failed.");
     auto a = j.unlock(ascii("cross-architecture test fixture"));

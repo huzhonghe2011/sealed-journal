@@ -99,9 +99,19 @@ jobs:
         shell: pwsh
         run: ./build.ps1 x64 -Test
 
-      - name: Cross-build ARM64
+      - name: Cross-build ARM64 and its test executable
         shell: pwsh
-        run: ./build.ps1 arm64
+        run: ./build.ps1 arm64 -CompileTests
+
+      - name: Transfer both test executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: journal-compatibility-tests
+          path: |
+            build/x64/JournalTests.exe
+            build/arm64/JournalTests.exe
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Package both releases and compute SHA-256
         if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
@@ -118,7 +128,7 @@ jobs:
             $zip = Join-Path $using:outputDir $name
             $exe = Join-Path $using:workspace "dist/$arch/Journal.exe"
             $license = Join-Path $using:workspace 'third_party/sodium/libsodium-LICENSE.txt'
-            Compress-Archive -LiteralPath @($exe, $license) -DestinationPath $zip -Force
+            Compress-Archive -LiteralPath @($exe, $license, (Join-Path $using:workspace 'LICENSE')) -DestinationPath $zip -Force
             $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $name"
           } -ThrottleLimit 2)
@@ -140,8 +150,42 @@ jobs:
           compression-level: 0
           overwrite: true
 
-  release:
+  arm64-tests:
     needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Download both test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: journal-compatibility-tests
+          path: tests
+
+      - name: Run native ARM64 regressions and exchange v1 archives in both directions
+        shell: pwsh
+        run: |
+          $arm = (Get-Item -LiteralPath 'tests/arm64/JournalTests.exe').FullName
+          $x64 = (Get-Item -LiteralPath 'tests/x64/JournalTests.exe').FullName
+          function Invoke-Test([string] $program, [string[]] $testArgs) {
+            & $program @testArgs
+            if ($LASTEXITCODE -ne 0) { throw "Journal tests failed with exit code $LASTEXITCODE." }
+          }
+          $fixtures = Join-Path $env:RUNNER_TEMP ('journal-interop-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $fixtures | Out-Null
+          Push-Location $fixtures
+          try {
+            Invoke-Test $arm @()
+            Invoke-Test $arm @('produce', 'from-arm64')
+            Invoke-Test $x64 @('consume', 'from-arm64')
+            Invoke-Test $x64 @('produce', 'from-x64')
+            Invoke-Test $arm @('consume', 'from-x64')
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $fixtures -Recurse -Force
+          }
+
+  release:
+    needs: [build, arm64-tests]
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: windows-latest
     timeout-minutes: 10
@@ -176,7 +220,7 @@ jobs:
 
           ## 构建与测试
 
-          x64 构建及控制台测试已通过。ARM64 已完成交叉编译。
+          x64 和 ARM64 构建、Windows 控制台测试和双向存档互读由此发布的 CI 工作流验证。GUI 和物理设备验收见源码中的 TESTING.md。
           '@ | Set-Content -LiteralPath 'release-notes.md' -Encoding utf8
 
           $releaseArgs = @(

@@ -31,10 +31,21 @@ public:
         data_ = nullptr;
         size_ = 0;
     }
+    // sodium_malloc attempts locking internally but does not report its outcome.
+    bool lock_memory() noexcept { return data_ && sodium_mlock(data_, size_) == 0; }
     Byte* data() { return data_; }
     const Byte* data() const { return data_; }
     size_t size() const { return size_; }
     Out out() { return {data_, size_}; }
     View view() const { return {data_, size_}; }
+};
+// Wipe trivially-copyable stack values even on exception paths.
+template<class T> class WipeOnExit {
+    T& value_;
+public:
+    explicit WipeOnExit(T& value) : value_(value) {}
+    WipeOnExit(const WipeOnExit&) = delete;
+    WipeOnExit& operator=(const WipeOnExit&) = delete;
+    ~WipeOnExit() { sodium_memzero(&value_, sizeof value_); }
 };
 } // namespace ej

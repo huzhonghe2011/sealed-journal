@@ -2,11 +2,53 @@
 #include "../journal/serializer.hpp"
 #include "../crypto/crypto.hpp"
 #include <limits>
+#include <memory>
+#include <shlobj.h>
 
 namespace ej {
-File::File(const Path& path, DWORD access, DWORD sharing, DWORD disposition) {
-    handle_ = CreateFileW(path.c_str(), access, sharing, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle_ == INVALID_HANDLE_VALUE) throw Error("Cannot open file. Check access and other open instances.");
+bool missing(DWORD error) noexcept {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+Path long_path(const Path& input) {
+    const auto& raw = input.native();
+    if (raw.starts_with(L"\\\\?\\")) return input;
+    require(!raw.empty() && !raw.starts_with(L"\\\\.\\"), "Invalid filesystem path.");
+    const auto size = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
+    if (!size) throw Error("Cannot resolve filesystem path.");
+    std::wstring absolute(size, L'\0');
+    const auto written = GetFullPathNameW(input.c_str(), size, absolute.data(), nullptr);
+    if (!written || written >= size) throw Error("Cannot resolve filesystem path.");
+    absolute.resize(written);
+    if (absolute.starts_with(L"\\\\")) return Path(L"\\\\?\\UNC\\" + absolute.substr(2));
+    return Path(L"\\\\?\\" + absolute);
+}
+Path resolved_directory(const Path& input) {
+    auto path = long_path(input);
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        throw FileError("Cannot access the selected directory.", GetLastError());
+    require((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0, "Select a directory, not a file.");
+    File directory(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto size = GetFinalPathNameByHandleW(directory.native(), nullptr, 0, FILE_NAME_NORMALIZED);
+    if (!size) throw Error("Cannot resolve filesystem path.");
+    std::wstring name(size, L'\0');
+    const auto written = GetFinalPathNameByHandleW(directory.native(), name.data(), size, FILE_NAME_NORMALIZED);
+    if (!written || written >= size) throw Error("Cannot resolve filesystem path.");
+    name.resize(written);
+    return Path(name);
+}
+Path local_data_directory() {
+    PWSTR raw{};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &raw))) return {};
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(raw, &CoTaskMemFree);
+    return long_path(Path(owned.get()) / L"SealedJournal");
+}
+File::File(const Path& path, DWORD access, DWORD sharing, DWORD disposition, DWORD flags) {
+    const auto extended = long_path(path);
+    handle_ = CreateFileW(extended.c_str(), access, sharing, nullptr, disposition, flags, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE)
+        throw FileError("Cannot open file. Check access and other open instances.", GetLastError());
 }
 uint64_t File::size() const {
     LARGE_INTEGER n{};
@@ -49,6 +91,32 @@ void write_new_file(const Path& path, View bytes) {
     File file(path, GENERIC_WRITE, 0, CREATE_NEW);
     file.write(bytes);
     file.flush();
+}
+Bytes read_bounded(File& file, size_t limit) {
+    const auto length = file.size();
+    require(length <= limit, "Unexpected file length.");
+    Bytes bytes(static_cast<size_t>(length));
+    file.read(bytes);
+    return bytes;
+}
+void write_atomic(const Path& path, View bytes) {
+    const auto target = long_path(path);
+    const auto temp = temporary_name(target.parent_path(), L".sealed-pending-");
+    // CREATE_NEW and a same-directory rename. Never delete the existing destination.
+    bool created = false;
+    try {
+        {
+            File pending(temp, GENERIC_WRITE, 0, CREATE_NEW);
+            created = true;
+            pending.write(bytes);
+            pending.flush();
+        }
+        if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw FileError("Cannot replace local settings or checkpoint.", GetLastError());
+    } catch (...) {
+        if (created) DeleteFileW(temp.c_str());
+        throw;
+    }
 }
 Path temporary_name(const Path& dir, std::wstring_view prefix) {
     constexpr wchar_t digits[] = L"0123456789abcdef";

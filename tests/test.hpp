@@ -22,6 +22,7 @@ inline constexpr Stamp sample_time{133801632000000000ULL, 330};
 void crypto_tests();
 void serialization_tests();
 void journal_tests(const Path&);
+void v11_tests(const Path&);
 void produce_interop(const Path&);
 void consume_interop(const Path&);
 } // namespace ej::test

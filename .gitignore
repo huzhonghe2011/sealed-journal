@@ -8,3 +8,6 @@ keys.dat
 journal.dat
 keys.pending-*
 .journal-new-*
+config.ini
+.journal-backup-*
+.sealed-pending-*

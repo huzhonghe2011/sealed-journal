@@ -49,8 +49,8 @@ Bytes encode_keys(const KeyFile& k) {
 KeyFile decode_keys(View bytes) {
     Reader r(bytes);
     r.literal("EJK1");
-    require(r.u32() == 1 && r.u32() == 1 && r.u32() == 0x13 &&
-            r.u32() == 1 && r.u32() == 1, "Unsupported key format or algorithm.");
+    if (!(r.u32() == 1 && r.u32() == 1 && r.u32() == 0x13 &&
+            r.u32() == 1 && r.u32() == 1)) throw Unsupported("Unsupported key format or algorithm.");
     KeyFile k;
     k.pub = r.fixed<32>(); k.kdf.ops = r.u64(); k.kdf.memory = r.u64();
     validate(k.kdf);

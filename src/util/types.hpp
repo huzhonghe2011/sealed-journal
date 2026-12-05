@@ -20,6 +20,7 @@ using Nonce = Fixed<24>;
 
 struct Error : std::runtime_error { using runtime_error::runtime_error; };
 struct FormatError : Error { using Error::Error; };
+struct Unsupported : FormatError { using FormatError::FormatError; };
 struct Truncated : FormatError { using FormatError::FormatError; };
 struct Authentication : Error { Authentication() : Error("Authentication failed.") {} };
 inline void require(bool value, const char* message) {

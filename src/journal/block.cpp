@@ -11,24 +11,28 @@ Bytes entry_ad(const PublicKey& pub, View prefix) {
 }
 constexpr int64_t ticks_per_minute = 600000000;
 uint64_t ticks(FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; }
-SYSTEMTIME local_fields(Stamp s) {
+void local_fields(const Stamp& s, SYSTEMTIME& local) {
     require(s.offset_minutes >= -1440 && s.offset_minutes <= 1440 && s.utc <= INT64_MAX,
             "Invalid entry timestamp.");
     int64_t delta = int64_t(s.offset_minutes) * ticks_per_minute;
+    WipeOnExit wipe_delta(delta);
     if ((delta < 0 && s.utc < static_cast<uint64_t>(-delta)) ||
         (delta > 0 && s.utc > static_cast<uint64_t>(INT64_MAX - delta))) throw FormatError("Invalid local time.");
     uint64_t value = static_cast<uint64_t>(static_cast<int64_t>(s.utc) + delta);
+    WipeOnExit wipe_value(value);
     FILETIME ft{static_cast<DWORD>(value), static_cast<DWORD>(value >> 32)};
-    SYSTEMTIME local{};
+    WipeOnExit wipe_ft(ft);
     require(FileTimeToSystemTime(&ft, &local) != FALSE, "Invalid entry timestamp.");
-    return local;
 }
 struct PayloadFields { Stamp stamp; View text; };
 PayloadFields parse_payload(View v) {
     Reader r(v);
     require(r.u32() == 1, "Unsupported payload version.");
     Stamp stamp{r.u64(), r.i32()};
-    local_fields(stamp);
+    WipeOnExit wipe_stamp(stamp);
+    SYSTEMTIME fields{};
+    WipeOnExit wipe_fields(fields);
+    local_fields(stamp, fields);
     auto text = r.take(r.u32());
     validate_text(text);
     require(r.u32() == 0, "Unsupported payload extension.");
@@ -36,8 +40,16 @@ PayloadFields parse_payload(View v) {
     return {stamp, text};
 }
 }
-Stamp Entry::stamp() const { return parse_payload(payload.view()).stamp; }
-View Entry::text() const { return parse_payload(payload.view()).text; }
+Stamp Entry::stamp() const {
+    auto fields = parse_payload(payload.view());
+    WipeOnExit wipe(fields);
+    return fields.stamp;
+}
+View Entry::text() const {
+    auto fields = parse_payload(payload.view());
+    WipeOnExit wipe(fields);
+    return fields.text;
+}
 
 Stamp current_stamp() {
     FILETIME now{}, local_as_utc{};
@@ -50,15 +62,20 @@ Stamp current_stamp() {
     return {ticks(now), static_cast<int32_t>((static_cast<int64_t>(ticks(local_as_utc)) -
             static_cast<int64_t>(ticks(utc_ms))) / ticks_per_minute)};
 }
-std::wstring display_stamp(Stamp stamp) {
-    const auto t = local_fields(stamp);
-    wchar_t buf[64]{};
-    const auto off = stamp.offset_minutes < 0 ? -stamp.offset_minutes : stamp.offset_minutes;
-    std::swprintf(buf, 64, L"%04u-%02u-%02u %02u:%02u  UTC%c%02d:%02d",
-            unsigned(t.wYear), unsigned(t.wMonth), unsigned(t.wDay), unsigned(t.wHour),
-            unsigned(t.wMinute), stamp.offset_minutes < 0 ? L'-' : L'+', off / 60, off % 60);
-    std::wstring result(buf);
-    sodium_memzero(buf, sizeof buf);
+Secret display_stamp(Stamp stamp) {
+    WipeOnExit wipe_stamp(stamp);
+    SYSTEMTIME fields{};
+    WipeOnExit wipe_fields(fields);
+    local_fields(stamp, fields);
+    constexpr size_t length = 64;
+    Secret result(length * sizeof(wchar_t));
+    auto* text = reinterpret_cast<wchar_t*>(result.data());
+    auto offset = stamp.offset_minutes < 0 ? -stamp.offset_minutes : stamp.offset_minutes;
+    WipeOnExit wipe_offset(offset);
+    if (std::swprintf(text, length, L"%04u-%02u-%02u %02u:%02u  UTC%c%02d:%02d",
+            unsigned(fields.wYear), unsigned(fields.wMonth), unsigned(fields.wDay), unsigned(fields.wHour),
+            unsigned(fields.wMinute), stamp.offset_minutes < 0 ? L'-' : L'+', offset / 60, offset % 60) < 0)
+        throw Error("Cannot display entry timestamp.");
     return result;
 }
 Bytes file_header(const PublicKey& pub) {
@@ -70,22 +87,26 @@ Bytes file_header(const PublicKey& pub) {
 PublicKey parse_header(View bytes) {
     Reader r(bytes);
     r.literal("EJD1");
-    require(r.u32() == 1 && r.u32() == 1 && r.u32() == 1 && r.u32() == 1,
-            "Unsupported journal version or algorithm.");
+    if (!(r.u32() == 1 && r.u32() == 1 && r.u32() == 1 && r.u32() == 1))
+        throw Unsupported("Unsupported journal version or algorithm.");
     auto key = r.fixed<32>(); r.end();
     return key;
 }
 uint32_t record_size(View first12) {
     if (first12.size() < 12) throw Truncated("Truncated record header.");
     Reader r(first12);
-    r.literal("EJB1"); require(r.u32() == 1, "Unsupported block version.");
+    r.literal("EJB1");
+    if (r.u32() != 1) throw Unsupported("Unsupported block version.");
     auto n = r.u32();
     require(n >= min_record && n <= max_record, "Invalid record length.");
     return n;
 }
 Bytes make_block(const PublicKey& pub, const Hash& previous, Stamp stamp, View text) {
     validate_text(text);
-    local_fields(stamp);
+    WipeOnExit wipe_stamp(stamp);
+    SYSTEMTIME fields{};
+    WipeOnExit wipe_fields(fields);
+    local_fields(stamp, fields);
     Secret payload(payload_overhead + text.size());
     Writer p(payload.out());
     p.u32(1); p.u64(stamp.utc); p.i32(stamp.offset_minutes); p.u32(static_cast<uint32_t>(text.size()));
@@ -122,7 +143,8 @@ Entry open_entry(const PublicKey& pub, View private_key, const Block& block) {
     auto dek = unseal(pub, private_key, block.wrapped);
     Entry entry{decrypt(dek.view(), block.nonce, block.cipher, entry_ad(pub, block.prefix))};
     dek.clear();
-    parse_payload(entry.payload.view());
+    auto fields = parse_payload(entry.payload.view());
+    WipeOnExit wipe(fields);
     return entry;
 }
 } // namespace ej

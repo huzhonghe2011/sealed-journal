@@ -19,6 +19,7 @@ int wmain(int argc, wchar_t** argv) {
         crypto_tests(); std::cout << "[pass] crypto\n";
         serialization_tests(); std::cout << "[pass] serialization\n";
         journal_tests(fixtures.path); std::cout << "[pass] journal, sharing, password change and recovery\n";
+        v11_tests(fixtures.path);
         return 0;
     } catch (const ej::Error& e) { std::cerr << "[fail] " << e.what() << '\n'; }
       catch (...) { std::cerr << "[fail] unexpected exception\n"; }

@@ -7,7 +7,8 @@ param(
     [string]$SodiumRoot = $env:JOURNAL_SODIUM_ROOT,
     [string]$Compiler = $env:JOURNAL_CXX,
     [string]$Windres = $env:JOURNAL_WINDRES,
-    [switch]$Test
+    [switch]$Test,
+    [switch]$CompileTests
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,7 @@ if ($Target -eq 'clean') {
     }
     return
 }
-if (-not $SodiumRoot) { $SodiumRoot = Join-Path $root 'third_party\sodium' }
+if (-not $SodiumRoot) { $SodiumRoot = Join-Path $root 'third_party/sodium' }
 $SodiumRoot = [IO.Path]::GetFullPath($SodiumRoot)
 
 function Find-Tool([string]$Override, [string]$Default, [string]$Triple) {
@@ -50,10 +51,11 @@ function Compile-Units([string[]]$Names, [string]$OutDir, [string]$Cxx, [string[
         $obj
     }
 }
-$core = @('src/util/file.cpp', 'src/util/utf.cpp', 'src/crypto/crypto.cpp', 'src/crypto/key_store.cpp',
-          'src/journal/block.cpp', 'src/journal/journal.cpp')
-$gui = @('src/main.cpp', 'src/gui/dialogs.cpp', 'src/gui/main_window.cpp')
-$tests = @('tests/main.cpp', 'tests/crypto_tests.cpp', 'tests/serialization_tests.cpp', 'tests/journal_tests.cpp')
+$core = @('src/util/file.cpp', 'src/util/utf.cpp', 'src/util/config.cpp', 'src/crypto/crypto.cpp', 'src/crypto/key_store.cpp',
+          'src/journal/block.cpp', 'src/journal/journal.cpp', 'src/journal/checkpoint.cpp')
+$uiSupport = @('src/gui/strings.cpp', 'src/gui/dialogs.cpp')
+$gui = @('src/main.cpp', 'src/gui/main_window.cpp')
+$tests = @('tests/main.cpp', 'tests/crypto_tests.cpp', 'tests/serialization_tests.cpp', 'tests/journal_tests.cpp', 'tests/v11_tests.cpp')
 $architectures = if ($Target -eq 'all') { @('arm64','x64') } else { @($Target) }
 foreach ($arch in $architectures) {
     $cpu = if ($arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
@@ -68,7 +70,7 @@ foreach ($arch in $architectures) {
     }
     $prefix = Join-Path $SodiumRoot $arch
     $include = Join-Path $prefix 'include'
-    $lib = Join-Path $prefix 'lib\libsodium.a'
+    $lib = Join-Path $prefix 'lib/libsodium.a'
     foreach ($item in @((Join-Path $include 'sodium.h'), $lib)) {
         if (-not (Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing $item. See README.md." }
     }
@@ -83,26 +85,31 @@ foreach ($arch in $architectures) {
     try { Invoke-Checked $rc @('-I','.','-i','app.rc','-O','coff','-o',$resource) }
     finally { Pop-Location }
     $commonObjects = @(Compile-Units $core $build $cxx $flags)
+    $uiObjects = @(Compile-Units $uiSupport $build $cxx $flags)
     $guiObjects = @(Compile-Units $gui $build $cxx $flags)
     $link = @('-fuse-ld=lld','-static','-Wl,--dynamicbase','-Wl,--nxcompat','-Wl,--high-entropy-va')
-    $libs = @($lib,'-lbcrypt','-ladvapi32')
+    $libs = @($lib,'-lbcrypt','-ladvapi32','-lcrypt32','-lole32','-lshell32','-luuid')
+    $uiLibs = @('-lcomctl32','-lgdi32','-luser32')
     $exe = Join-Path $build 'Journal.exe'
-    Invoke-Checked $cxx ($link + @('-municode','-mwindows') + $commonObjects + $guiObjects +
-        @($resource) + $libs + @('-lole32','-lshell32','-luuid','-lgdi32','-luser32','-o',$exe))
+    Invoke-Checked $cxx ($link + @('-municode','-mwindows') + $commonObjects + $guiObjects + $uiObjects +
+        @($resource) + $libs + $uiLibs + @('-lwtsapi32','-o',$exe))
     Copy-Item -LiteralPath $exe -Destination (Join-Path $dist 'Journal.exe') -Force
     Write-Host "Built $dist\Journal.exe"
-    if ($Test) {
+    if ($Test -or $CompileTests) {
         $testObjects = @(Compile-Units $tests $build $cxx $flags)
         $testExe = Join-Path $build 'JournalTests.exe'
-        Invoke-Checked $cxx ($link + @('-municode','-mconsole') + $commonObjects + $testObjects + $libs + @('-o',$testExe))
-        Push-Location $build
-        try { Invoke-Checked $testExe @() } finally { Pop-Location }
+        Invoke-Checked $cxx ($link + @('-municode','-mconsole') + $commonObjects + $testObjects + $uiObjects +
+            @($resource) + $libs + $uiLibs + @('-o',$testExe))
+        if ($Test) {
+            Push-Location $build
+            try { Invoke-Checked $testExe @() } finally { Pop-Location }
+        }
     }
 }
 
 if ($Target -eq 'all' -and $Test) {
-    $armTest = Join-Path $buildRoot 'arm64\JournalTests.exe'
-    $x64Test = Join-Path $buildRoot 'x64\JournalTests.exe'
+    $armTest = Join-Path $buildRoot 'arm64/JournalTests.exe'
+    $x64Test = Join-Path $buildRoot 'x64/JournalTests.exe'
     $fixtures = Join-Path $buildRoot ('interop-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $fixtures | Out-Null
     try {

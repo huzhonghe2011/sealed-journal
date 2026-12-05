@@ -121,17 +121,17 @@ jobs:
           $outputDir = Join-Path $workspace 'release'
           New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
 
-          $checksums = @('x64', 'arm64' | ForEach-Object -Parallel {
+          $checksums = @('x64', 'arm64' | ForEach-Object {
             $ErrorActionPreference = 'Stop'
             $arch = $_
             $name = "Journal-windows-$arch.zip"
-            $zip = Join-Path $using:outputDir $name
-            $exe = Join-Path $using:workspace "dist/$arch/Journal.exe"
-            $license = Join-Path $using:workspace 'third_party/sodium/libsodium-LICENSE.txt'
-            Compress-Archive -LiteralPath @($exe, $license, (Join-Path $using:workspace 'LICENSE')) -DestinationPath $zip -Force
+            $zip = Join-Path $outputDir $name
+            $exe = Join-Path $workspace "dist/$arch/Journal.exe"
+            $license = Join-Path $workspace 'third_party/sodium/libsodium-LICENSE.txt'
+            Compress-Archive -LiteralPath @($exe, $license, (Join-Path $workspace 'LICENSE')) -DestinationPath $zip -Force
             $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $name"
-          } -ThrottleLimit 2)
+          })
 
           if ($checksums.Count -ne 2) { throw 'Expected a checksum for each ZIP.' }
           $sums = Join-Path $outputDir 'SHA256SUMS.txt'

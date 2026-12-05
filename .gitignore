@@ -1,0 +1,10 @@
+/build/
+/dist/
+/third_party/sodium/
+*.o
+*.exe
+*.dll
+keys.dat
+journal.dat
+keys.pending-*
+.journal-new-*

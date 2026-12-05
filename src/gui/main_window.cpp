@@ -155,7 +155,7 @@ struct Window {
             show_selected();
         }
         auto label = rows.empty() ? std::wstring(L"No entries.") :
-              L"Entries " + std::to_wstring(pages.back().count+1) + L" - " + std::to_wstring(at.count);
+              L"Entries " + std::to_wstring(pages.back().count+1) + L" – " + std::to_wstring(at.count);
         SetWindowTextW(status, label.c_str());
     }
     void open_archive() {

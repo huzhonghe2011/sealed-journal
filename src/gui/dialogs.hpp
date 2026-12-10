@@ -1,14 +1,19 @@
 #pragma once
 #include "strings.hpp"
 #include "open_flow.hpp"
+#include "../journal/protocol.hpp"
 #include "../util/secure_buffer.hpp"
 #include <optional>
 #include <shellapi.h>
 
 namespace ej::gui {
 struct Passwords { Secret current, replacement; };
-enum class Picker { open, create, backup };
-std::optional<Passwords> ask_passwords(HWND owner, int resource);
+enum class Picker { open, create, backup, migration_source, migration_target };
+enum class PasswordUse { reading, writing, source, destination };
+std::optional<Passwords> ask_passwords(HWND owner, int resource, PasswordUse use = PasswordUse::reading);
+std::optional<bool> choose_write_protection(HWND owner);
+std::optional<bool> choose_migration_source(HWND owner);
+std::optional<Protocol> choose_migration_version(HWND, Protocol source, std::span<const Protocol>, bool unanchored);
 void cancel_passwords(HWND owner) noexcept;
 std::optional<Path> choose_journal(HWND owner, Picker);
 Secret read_control(HWND control, size_t limit);

@@ -49,8 +49,8 @@ void journal_tests(const Path& root) {
     auto dat = dir / L"journal.dat";
     auto keys = dir / L"keys.dat";
     auto a = ascii("test password A"), b = ascii("test password B");
-    Journal::create(dir, a);
-    rejects<FormatError>([&]{ Journal::create(dir,b); }, "Existing journal overwritten.");
+    Journal::create_v1(dir, a);
+    rejects<FormatError>([&]{ Journal::create_v1(dir,b); }, "Existing journal overwritten.");
     Bytes valid;
     {
         Journal j(dir, dir.parent_path() / L"test-history");
@@ -111,7 +111,7 @@ void journal_tests(const Path& root) {
     overwrite_fixture(keys, good_keys);
 }
 void produce_interop(const Path& dir) {
-    Journal::create(dir, ascii("cross-architecture test fixture"));
+    Journal::create_v1(dir, ascii("cross-architecture test fixture"));
     Journal j(dir, dir.parent_path() / L"test-history");
     auto text = from_wide(L"架构互读\U0001F4D6");
     j.append(text.view(), sample_time);

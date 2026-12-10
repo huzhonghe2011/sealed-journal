@@ -32,5 +32,5 @@ inline View ascii(std::string_view s) {
 inline bool equal(View a, View b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
-inline constexpr uint32_t max_text = 1024 * 1024;
+inline constexpr uint32_t max_text = 1024 * 1024, max_title = 1024;
 } // namespace ej

@@ -113,6 +113,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Generate x64 interoperability fixtures
+        shell: pwsh
+        run: |
+          $exe = (Get-Item -LiteralPath 'build/x64/JournalTests.exe').FullName
+          New-Item -ItemType Directory -Path fixtures | Out-Null
+          & $exe produce fixtures/from-x64-v1
+          if ($LASTEXITCODE -ne 0) { throw 'x64 v1 fixture generation failed.' }
+          & $exe produce-v2 fixtures/from-x64-v2
+          if ($LASTEXITCODE -ne 0) { throw 'x64 v2 fixture generation failed.' }
+
+      - name: Transfer x64 interoperability fixtures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: journal-x64-fixtures
+          path: |
+            fixtures/from-x64-v1/
+            fixtures/from-x64-v2/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Package both releases and compute SHA-256
         if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         shell: pwsh
@@ -161,37 +181,75 @@ jobs:
           name: journal-compatibility-tests
           path: tests
 
-      - name: Run native ARM64 regressions and exchange v1 archives in both directions
+      - name: Download x64 interoperability fixtures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: journal-x64-fixtures
+          path: fixtures
+
+      - name: Run native ARM64 regressions, read x64 archives and produce ARM64 archives
         shell: pwsh
         run: |
           $arm = (Get-Item -LiteralPath 'tests/arm64/JournalTests.exe').FullName
-          $x64 = (Get-Item -LiteralPath 'tests/x64/JournalTests.exe').FullName
           function Invoke-Test([string] $program, [string[]] $testArgs) {
             & $program @testArgs
             if ($LASTEXITCODE -ne 0) { throw "Journal tests failed with exit code $LASTEXITCODE." }
           }
-          $fixtures = Join-Path $env:RUNNER_TEMP ('journal-interop-' + [Guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $fixtures | Out-Null
-          Push-Location $fixtures
-          try {
-            Invoke-Test $arm @()
-            Invoke-Test $arm @('produce', 'from-arm64')
-            Invoke-Test $x64 @('consume', 'from-arm64')
-            Invoke-Test $x64 @('produce', 'from-x64')
-            Invoke-Test $arm @('consume', 'from-x64')
-          } finally {
-            Pop-Location
-            Remove-Item -LiteralPath $fixtures -Recurse -Force
-          }
+          Invoke-Test $arm @()
+          Invoke-Test $arm @('consume', 'fixtures/from-x64-v1')
+          Invoke-Test $arm @('consume-v2', 'fixtures/from-x64-v2')
+          Invoke-Test $arm @('produce', 'fixtures/from-arm64-v1')
+          Invoke-Test $arm @('produce-v2', 'fixtures/from-arm64-v2')
+
+      - name: Transfer ARM64 interoperability fixtures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: journal-arm64-fixtures
+          path: |
+            fixtures/from-arm64-v1/
+            fixtures/from-arm64-v2/
+          if-no-files-found: error
+          retention-days: 7
+
+  x64-interop:
+    needs: arm64-tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: journal-compatibility-tests
+          path: tests
+
+      - name: Download ARM64 interoperability fixtures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: journal-arm64-fixtures
+          path: fixtures
+
+      - name: Read ARM64 archives on native x64
+        shell: pwsh
+        run: |
+          $x64 = (Get-Item -LiteralPath 'tests/x64/JournalTests.exe').FullName
+          & $x64 consume fixtures/from-arm64-v1
+          if ($LASTEXITCODE -ne 0) { throw 'x64 could not read the ARM64 v1 archive.' }
+          & $x64 consume-v2 fixtures/from-arm64-v2
+          if ($LASTEXITCODE -ne 0) { throw 'x64 could not read the ARM64 v2 archive.' }
 
   release:
-    needs: [build, arm64-tests]
+    needs: [build, arm64-tests, x64-interop]
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Check out tagged release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -203,32 +261,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          @'
-          ## Windows 11 下载
-
-          - x64（Intel / AMD）：使用 `Journal-windows-x64.zip`。
-          - ARM64（Windows on Arm）：使用 `Journal-windows-arm64.zip`。
-          - 解压后运行 `Journal.exe`。
-
-          ## 校验下载
-
-          从本页下载 `SHA256SUMS.txt`。在下载目录运行下面的 PowerShell 命令，将得到的 SHA-256 与清单中同名 ZIP 的值比较。
-
-          `Get-FileHash -Algorithm SHA256 -LiteralPath .\Journal-windows-x64.zip`
-
-          ARM64 用户将命令中的文件名换为 `Journal-windows-arm64.zip`。
-
-          ## 构建与测试
-
-          x64 和 ARM64 构建、Windows 控制台测试和双向存档互读由此发布的 CI 工作流验证。GUI 和物理设备验收见源码中的 TESTING.md。
-          '@ | Set-Content -LiteralPath 'release-notes.md' -Encoding utf8
+          $notes = Join-Path 'docs/releases' "$env:GITHUB_REF_NAME.md"
+          if (!(Test-Path -LiteralPath $notes -PathType Leaf)) { throw "Missing release notes for $env:GITHUB_REF_NAME." }
 
           $releaseArgs = @(
             'release', 'create', $env:GITHUB_REF_NAME,
             '--repo', $env:GITHUB_REPOSITORY,
             '--verify-tag',
-            '--title', "Encrypted Hash-Chained Journal $env:GITHUB_REF_NAME",
-            '--notes-file', 'release-notes.md',
+            '--title', "Sealed Journal $env:GITHUB_REF_NAME",
+            '--notes-file', $notes,
             'release/Journal-windows-x64.zip',
             'release/Journal-windows-arm64.zip',
             'release/SHA256SUMS.txt'

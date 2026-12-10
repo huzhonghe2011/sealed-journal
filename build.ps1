@@ -52,10 +52,12 @@ function Compile-Units([string[]]$Names, [string]$OutDir, [string]$Cxx, [string[
     }
 }
 $core = @('src/util/file.cpp', 'src/util/utf.cpp', 'src/util/config.cpp', 'src/crypto/crypto.cpp', 'src/crypto/key_store.cpp',
-          'src/journal/block.cpp', 'src/journal/journal.cpp', 'src/journal/checkpoint.cpp')
+          'src/journal/block.cpp', 'src/journal/journal.cpp', 'src/journal/checkpoint.cpp', 'src/journal/v2.cpp',
+          'src/journal/staging.cpp', 'src/journal/migration.cpp')
 $uiSupport = @('src/gui/strings.cpp', 'src/gui/dialogs.cpp')
 $gui = @('src/main.cpp', 'src/gui/main_window.cpp')
-$tests = @('tests/main.cpp', 'tests/crypto_tests.cpp', 'tests/serialization_tests.cpp', 'tests/journal_tests.cpp', 'tests/v11_tests.cpp')
+$tests = @('tests/main.cpp', 'tests/crypto_tests.cpp', 'tests/serialization_tests.cpp', 'tests/journal_tests.cpp', 'tests/v11_tests.cpp',
+           'tests/v2_codec_tests.cpp', 'tests/v2_tests.cpp')
 $architectures = if ($Target -eq 'all') { @('arm64','x64') } else { @($Target) }
 foreach ($arch in $architectures) {
     $cpu = if ($arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
@@ -119,7 +121,11 @@ if ($Target -eq 'all' -and $Test) {
         Invoke-Checked $x64Test @('consume', $fromArm)
         Invoke-Checked $x64Test @('produce', $fromX64)
         Invoke-Checked $armTest @('consume', $fromX64)
-        Write-Host '[pass] ARM64 and x64 exchanged real encrypted archives in both directions.'
+        Invoke-Checked $armTest @('produce-v2', (Join-Path $fixtures 'v2-from-arm64'))
+        Invoke-Checked $x64Test @('consume-v2', (Join-Path $fixtures 'v2-from-arm64'))
+        Invoke-Checked $x64Test @('produce-v2', (Join-Path $fixtures 'v2-from-x64'))
+        Invoke-Checked $armTest @('consume-v2', (Join-Path $fixtures 'v2-from-x64'))
+        Write-Host '[pass] ARM64 and x64 exchanged v1 and v2 encrypted archives in both directions.'
     } finally {
         Remove-Item -LiteralPath $fixtures -Recurse -Force
     }

@@ -1,6 +1,42 @@
-# 威胁模型与内存清理
+# 威胁模型与内存清理 · Security model
 
-## 本地可信历史
+## v2 凭据与可信历史
+
+| 凭据 | 用途 |
+| --- | --- |
+| 阅读密码 | 解包 X25519 私钥与独立的 Ed25519 所有者种子。读取历史，或在短时管理操作中签署策略。 |
+| 写入密码 | 解包当前时代的独立 Ed25519 写入种子。授权一次封存。每次重新验证，无签名密钥缓存。 |
+| 公开密钥 | X25519 公钥允许加密新条目。所有者和各时代写入公钥用于公开验证相应签名。 |
+
+自由封存是默认策略。当前模式由所有者签名的起始记录和按顺序验证的策略变更决定。授权期的条目使用当期写入签名。普通条目、迁移条目和管理记录的类型参与签名与认证，连同存档身份、条目位置、时代、前块哈希、封装 DEK、nonce 与密文。切换模式不会改变历史条目的验证含义。协议、域隔离和参数详见 [v2 规范](docs/protocol-v2.md)。
+
+- 阅读密码与写入密码使用独立随机盐、用途隔离的 KDF 与 AEAD 包装。初始设置和策略更新拒绝复用当前阅读密码。阅读改密也检查与活跃写入密码的冲突。不要在多个存档或多个历史时期重复使用口令。
+- 修改或重置写入密码都会生成新的签名密钥。正常改密额外验证旧写入密码。所有者可以启用、关闭和重置写入保护，但无法从阅读凭据恢复原写入种子。前任签名密钥泄露后，应轮换密钥。如果对手持有历史私钥、又能回滚到没有相应检查点的较旧状态，那个时代仍有被伪造的风险。
+- 阅读改密重新包装原有 X25519 私钥和所有者种子。持有旧包装及其密码，或已取得这两份秘密的人，仍可解密同一密钥下的条目或以所有者身份签署。发生此类泄露时，使用新密钥独立建档保护未来条目，并保留经核验的原档作历史参考。阅读改密本身没有撤销泄露的密钥。
+- v2 继续使用当前 Windows 用户的 DPAPI，并同时锚定协议、存档身份、帧边界、链头、策略时代和写入公钥。已知存档的旧副本会在相同 DPAPI 存储中触发回滚、分支或路径身份告警。v2 存档及其已知路径无法通过应用内的 v1 重建操作降级。打开原始 v1 文件会明确显示其旧协议与自由封存模式。
+- 对策略变更先刷盘保存签名候选、再锚定预期新边界，最后写入主链。只有候选、已存在的尾部字节和 DPAPI 锚点完全一致时，才能补齐变更。候选缺失、存储受损或不一致时阻止写入。普通封存已刷盘而更新检查点失败时，界面会告知已经封存。再次打开时会验证锚点与延伸链。
+- 迁移要求源结构、完整链和所有密文通过核验，并检查本地锚点状态。源没有既有锚点时，界面会单独提示。v1 没有作者签名，迁移的所有者签名只见证导入，不能追溯证明旧条目的作者。来源指纹、计数、链头和帧长度属于公开元数据，原时间、标题和正文保持加密。
+
+### 边界与恢复
+
+本机第一次打开、换机或本地锚点丢失后，无法仅靠存档确认整个已知历史。在缺少可信外部证据的另一台设备上，一个一致的旧副本或用新密钥生成的整个替代存档可能通过内部校验。DPAPI 也无法抵御控制 Windows 用户、管理员或操作系统的对手。恶意软件可观察输入、截取进程内存或重建本地信任。加密和签名无法阻止文件被删除或因设备故障丢失。加密的标题、正文和时间不阻止从文件大小、文件日期、记录数、顺序、可见封存模式和迁移来源推断活动。
+
+存储可靠性取决于文件系统、驱动与设备兑现刷盘和改名承诺。断电或强制终止可能留下加密暂存文件、候选密钥或未完全写入的尾块。保留原目录、可用的本地锚点和候选文件，优先从完整可信的副本恢复。参见[中英文操作与恢复指南](docs/user-guide.md)。旧版程序不能解释 v2 的签名与策略。
+
+### v2 敏感内存
+
+沿用下文 v1 安全分配、锁页、访问保护和清理机制。v2 明文标题、正文、时间、凭据和密钥使用 `Secret` 或带擦除守卫的短时栈值。阅读会话只留下所需的 X25519 私钥。所有者种子、写入种子、Ed25519 展开私钥和 KDF 中间值按操作解除并擦除，所有者种子不进入常驻阅读会话。迁移一次解密一条源记录，验证时同时持有相对应的目标条目，暂存目录中只有加密存档。分页和锁定会清除标题索引，布局配置只保存非敏感偏好。操作系统管理的控件、页文件和转储仍有下文所述边界。
+
+## English security summary
+
+- The reading password unwraps the X25519 reader and a separate Ed25519 owner key. The writing password unwraps only the active writing key and is verified for every authenticated seal. The owner signs policy changes and imports. Authenticated entries keep the writer and epoch they originally used. Imported entries attest to a verified migration, with no claim about the original author.
+- Changing or resetting the writing password rotates its key. The regular change also requires the old writing password. Reading-password changes rewrap the same keys. An attacker holding the old reading wrapper and its password, or the underlying secrets, can still read or exercise owner authority. Use a separately keyed archive for future entries after a reader/owner key compromise.
+- A Windows user-scope DPAPI checkpoint binds the archive identity, policy and known history. The archive alone cannot prove completeness on first use or when its external anchor is unavailable. Same-user malware, administrators and OS compromise can bypass local protections. Deletion and storage failure can destroy data. Public metadata includes lengths, order, policy, migration provenance and filesystem times.
+- Keep verified encrypted backups and the reading password. Preserve the original files and local checkpoint after a failure. An interrupted policy update can resume only from the exact signed, checkpointed candidate. See the [user guide](docs/user-guide.md#english) and [v2 wire specification](docs/protocol-v2.md).
+
+## v1 兼容性与原有敏感内存机制
+
+### v1 本地可信历史
 
 应用保持 v1 的公开 BLAKE2b-256 哈希链和每条记录的 AEAD 认证。公开链用于验证当前文件的结构、记录边界和哈希链接。读取时另外认证 sealed DEK、正文密文和关联数据。状态栏中的密文认证只涵盖实际读取的记录，公开链和本地历史分别显示。
 
@@ -11,7 +47,7 @@
 - 文件写入且 **FlushFileBuffers** 返回成功后，使用刷盘的同目录临时文件和 **MoveFileExW** 原子替换检查点。若日记已提交而检查点更新失败，草稿已经封存，下一次验证可根据旧锚点确认合法扩展。若日记写入或刷盘本身返回失败，应用保留草稿并禁止再次提交，直到重新打开并检查当前档案。
 - **安全 → 重建本地信任基准** 会显示当前块数和检查点状态，并要求单独确认。确认后再次比较存档公钥、前缀和当时的历史状态，再更新信任记录。此操作会接受当前历史及其可能存在的缺失或变化。原 v1 数据文件不会被修复或截短。
 
-## 对手与边界
+### v1 对手与边界
 
 | 情形 | 保护与限制 |
 | --- | --- |
@@ -22,7 +58,7 @@
 | 窃取密钥文件或备份 | 对手仍需解包长期密钥，可离线尝试密码。Argon2id 提高试猜成本。更换密码只改新包装，持有旧包装和旧密码的人仍可读取相同密钥对下的历史和后续记录。 |
 | 文件和磁盘观察 | 文件可泄露公钥、条数、顺序、长度和文件系统级时间。条目正文、自带时间和 UTC 偏移保持加密。 |
 
-## 敏感数据的清理路径
+### 通用敏感数据清理路径
 
 | 数据 | 具体代码和清理路径 |
 | --- | --- |

@@ -48,7 +48,7 @@ void history_tests(const Path& root) {
     auto directory = root / L"known history";
     auto db = root / L"isolated history storage";
     auto data = directory / L"journal.dat";
-    Journal::create(directory, ascii(pw));
+    Journal::create_v1(directory, ascii(pw));
     Bytes one, two;
     {
         Journal j(directory, db);
@@ -141,7 +141,7 @@ void history_tests(const Path& root) {
         j.reset_history(j.inspect());
     }
     const auto foreign = root / L"new identity";
-    Journal::create(foreign, ascii("foreign password"));
+    Journal::create_v1(foreign, ascii("foreign password"));
     overwrite_fixture(directory / L"keys.dat", snapshot(foreign / L"keys.dat"));
     overwrite_fixture(data, snapshot(foreign / L"journal.dat"));
     {
@@ -179,7 +179,7 @@ void targets_and_drafts(const Path& root) {
     std::filesystem::create_directories(dir);
     auto journal = dir / L"日记 \U0001F4D6";
     auto db = root / L"target history";
-    Journal::create(journal, ascii(pw));
+    Journal::create_v1(journal, ascii(pw));
     struct Drop { HDROP h; ~Drop() { DragFinish(h); } };
     Drop single{fake_drop({journal.native()})};
     Drop multi{fake_drop({journal.native(), dir.native()})};
@@ -203,7 +203,7 @@ void targets_and_drafts(const Path& root) {
     overwrite_fixture(journal / L"journal.dat", header);
 
     auto other = root / L"other journal";
-    Journal::create(other, ascii("different fixture password"));
+    Journal::create_v1(other, ascii("different fixture password"));
     auto current = std::make_unique<Journal>(journal, db);
     auto target = std::make_unique<Journal>(other, db);
     auto unlocked = std::optional<Archive>(current->unlock(ascii(pw)));
@@ -256,16 +256,17 @@ void preferences_and_cleanup(const Path& root) {
           "Wrong first-run preferences.");
     prefs.language = Language::english;
     prefs.idle_minutes = 5;
+    prefs.reading_split = 575;
     prefs.placement = RECT{1, 2, 801, 602};
     check(config.save(prefs), "Portable preference write failed.");
     auto restored = Config(portable, fallback).load(Language::chinese);
-    check(restored.language == Language::english && restored.idle_minutes == 5 &&
+    check(restored.language == Language::english && restored.idle_minutes == 5 && restored.reading_split == 575 &&
           restored.placement && restored.placement->right == 801, "Portable preferences not restored.");
     overwrite_fixture(portable, ascii("[General]\nLanguage=bad\n[Security]\nAutoLockMinutes=4\n"
-                                     "LockOnSessionLock=bad\nBypassIntegrity=1\n[Window]\nX=-9999999\n"));
+                                     "LockOnSessionLock=bad\nBypassIntegrity=1\n[Window]\nX=-9999999\nReadingSplit=-3\n"));
     restored = Config(portable, fallback).load(Language::chinese);
     check(restored.language == Language::chinese && restored.idle_minutes == 0 &&
-          restored.lock_session && !restored.placement, "Malformed preferences did not fall back.");
+          restored.lock_session && !restored.placement && restored.reading_split == 360, "Malformed preferences did not fall back.");
     if (!CreateDirectoryW((root / L"read-only.ini").c_str(), nullptr)) throw Error("Cannot create config fixture.");
     Config blocked(root / L"read-only.ini", fallback);
     prefs.language = Language::chinese;

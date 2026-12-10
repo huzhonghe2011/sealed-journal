@@ -74,8 +74,14 @@ void File::write(View src) {
     while (!src.empty()) {
         DWORD done{};
         auto n = static_cast<DWORD>(std::min<size_t>(src.size(), 1u << 20));
-        if (!WriteFile(handle_, src.data(), n, &done, nullptr) || !done)
-            throw Error("Disk write failed.");
+        if (!WriteFile(handle_, src.data(), n, &done, nullptr)) {
+            const auto code = GetLastError();
+            const auto message = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL ?
+                "The destination disk is full." : code == ERROR_ACCESS_DENIED ?
+                "Write access is denied." : "Disk write failed.";
+            throw FileError(message, code);
+        }
+        if (!done) throw Error("Disk write failed.");
         src = src.subspan(done);
     }
 }

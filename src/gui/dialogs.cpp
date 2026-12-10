@@ -103,7 +103,7 @@ Path drop_directory(HDROP drop) {
 namespace {
 constexpr wchar_t password_dialog[] = L"SealedJournalPasswordDialog";
 constexpr UINT cancel_secret_dialog = WM_APP + 1;
-struct DialogState { int resource; Passwords values; };
+struct DialogState { int resource; PasswordUse use; Passwords values; };
 void clear_passwords(HWND hwnd) noexcept {
     for (auto id : {IDC_CURRENT, IDC_NEW, IDC_CONFIRM}) erase_control(GetDlgItem(hwnd, id));
 }
@@ -119,10 +119,14 @@ INT_PTR CALLBACK password_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (HWND edit = GetDlgItem(h, id)) SendMessageW(edit, EM_SETLIMITTEXT, 1024, 0);
         }
         const bool unlocking = state.resource == IDD_PASSWORD, creating = state.resource == IDD_CREATE;
-        SetWindowTextW(h, tr(unlocking ? Text::unlock_title : creating ? Text::create_button : Text::change_title));
-        SetDlgItemTextW(h, IDC_CURRENT_LABEL, tr(unlocking ? Text::journal_password : Text::current_password));
-        SetDlgItemTextW(h, IDC_NEW_LABEL, tr(Text::new_password));
-        SetDlgItemTextW(h, IDC_CONFIRM_LABEL, tr(Text::confirm_password));
+        const bool writing = state.use == PasswordUse::writing, source = state.use == PasswordUse::source;
+        const bool destination = state.use == PasswordUse::destination;
+        SetWindowTextW(h, tr(writing ? Text::write_password : source ? Text::source_password :
+                            destination ? Text::target_password_title :
+                            unlocking ? Text::unlock_title : creating ? Text::create_button : Text::change_title));
+        SetDlgItemTextW(h, IDC_CURRENT_LABEL, tr(writing ? Text::write_password : source ? Text::source_password : Text::read_password));
+        SetDlgItemTextW(h, IDC_NEW_LABEL, tr(writing ? Text::new_write_password : Text::new_read_password));
+        SetDlgItemTextW(h, IDC_CONFIRM_LABEL, tr(writing ? Text::confirm_write_password : Text::confirm_read_password));
         SetDlgItemTextW(h, IDOK, tr(unlocking ? Text::unlock_button : creating ? Text::create_button : Text::change_button));
         SetDlgItemTextW(h, IDCANCEL, tr(Text::cancel));
         return TRUE;
@@ -164,16 +168,48 @@ void cancel_passwords(HWND owner) noexcept {
     if (auto dialog = static_cast<HWND>(GetPropW(owner, password_dialog)))
         SendMessageW(dialog, cancel_secret_dialog, 0, 0);
 }
-std::optional<Passwords> ask_passwords(HWND owner, int resource) {
-    DialogState state{resource, {}};
+std::optional<Passwords> ask_passwords(HWND owner, int resource, PasswordUse use) {
+    DialogState state{resource, use, {}};
     auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(resource), owner,
                                   password_proc, reinterpret_cast<LPARAM>(&state));
     if (result == -1) throw Error("Cannot display password dialog.");
     if (result != IDOK) return std::nullopt;
     return std::move(state.values);
 }
+std::optional<bool> choose_write_protection(HWND owner) {
+    const TASKDIALOG_BUTTON buttons[]{{IDNO, tr(Text::open_sealing)}, {IDYES, tr(Text::authenticated_sealing)},
+                                    {IDCANCEL, tr(Text::cancel)}};
+    const auto selected = task(owner, tr(Text::write_choice), buttons, IDNO, TD_INFORMATION_ICON);
+    if (selected == IDCANCEL) return {};
+    return selected == IDYES;
+}
+std::optional<bool> choose_migration_source(HWND owner) {
+    const TASKDIALOG_BUTTON buttons[]{{IDYES, tr(Text::use_current)}, {IDNO, tr(Text::choose_source)},
+                                    {IDCANCEL, tr(Text::cancel)}};
+    const auto selected = task(owner, tr(Text::migration_choose_source), buttons, IDYES, TD_INFORMATION_ICON);
+    if (selected == IDCANCEL) return {};
+    return selected == IDYES;
+}
+std::optional<Protocol> choose_migration_version(HWND owner, Protocol source, std::span<const Protocol> versions,
+                                                 bool unanchored) {
+    const auto name = [](Protocol version) { return L"v" + std::to_wstring(static_cast<uint32_t>(version)); };
+    auto text = std::wstring(tr(Text::migration_from)) + L" " + name(source) + L"\n" + tr(Text::migration_to);
+    text += std::wstring(L"\n\n") + tr(Text::migration_new);
+    if (unanchored) text += std::wstring(L"\n\n") + tr(Text::migration_source_unanchored);
+    std::vector<std::wstring> names;
+    names.reserve(versions.size());
+    for (auto version : versions) names.push_back(name(version));
+    std::vector<TASKDIALOG_BUTTON> buttons;
+    constexpr int first = 1000;
+    for (size_t i = 0; i < names.size(); ++i)
+        buttons.push_back({first + static_cast<int>(i), names[i].c_str()});
+    buttons.push_back({IDCANCEL, tr(Text::cancel)});
+    const int index = task(owner, text.c_str(), buttons, IDCANCEL, TD_INFORMATION_ICON) - first;
+    if (index < 0 || static_cast<size_t>(index) >= versions.size()) return {};
+    return versions[static_cast<size_t>(index)];
+}
 std::optional<Path> choose_journal(HWND owner, Picker kind) {
-    const bool create = kind != Picker::open;
+    const bool create = kind != Picker::open && kind != Picker::migration_source;
     IFileDialog* raw{};
     com_check(CoCreateInstance(create ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr,
             CLSCTX_INPROC_SERVER, IID_IFileDialog, reinterpret_cast<void**>(&raw)));
@@ -187,11 +223,14 @@ std::optional<Path> choose_journal(HWND owner, Picker kind) {
     } else flags |= FOS_PICKFOLDERS;
     com_check(dialog->SetOptions(flags));
     const bool backup = kind == Picker::backup;
-    com_check(dialog->SetTitle(tr(backup ? Text::backup_title : create ? Text::create_picker : Text::open_picker)));
+    const bool migrate = kind == Picker::migration_target;
+    com_check(dialog->SetTitle(tr(backup ? Text::backup_title : migrate ? Text::migration_target :
+                                 kind == Picker::migration_source ? Text::migration_open_source :
+                                 create ? Text::create_picker : Text::open_picker)));
     com_check(dialog->SetOkButtonLabel(tr(backup ? Text::backup_button : create ? Text::create_button : Text::open_button)));
     if (create) {
         com_check(dialog->SetFileNameLabel(tr(Text::folder_name)));
-        com_check(dialog->SetFileName(backup ? L"Journal-backup" : L"MyJournal"));
+        com_check(dialog->SetFileName(backup ? L"Journal-backup" : migrate ? L"Journal-migrated" : L"MyJournal"));
     }
     HRESULT hr = dialog->Show(owner);
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;

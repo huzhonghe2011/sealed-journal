@@ -62,6 +62,10 @@ Preferences parse(std::string_view input, Language language) {
             else if (key == "Y") y = integer(value);
             else if (key == "Width") width = integer(value);
             else if (key == "Height") height = integer(value);
+            else if (key == "ReadingSplit") {
+                if (const auto split = integer(value); split && *split >= 200 && *split <= 750)
+                    config.reading_split = *split;
+            }
         }
     }
     if (config.remember_placement && x && y && width && height &&
@@ -119,7 +123,7 @@ bool Config::save(const Preferences& config) noexcept {
             text += "\r\nHeight=" + std::to_string(r.bottom - r.top);
             text += "\r\nMaximized=" + std::to_string(config.maximized);
         }
-        text += "\r\n";
+        text += "\r\nReadingSplit=" + std::to_string(config.reading_split) + "\r\n";
         if (!use_fallback_ && !portable_.empty()) {
             try { write_atomic(portable_, ascii(text)); return true; }
             catch (...) {}

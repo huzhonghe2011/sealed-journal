@@ -1,9 +1,11 @@
 #include "main_window.hpp"
 #include "dialogs.hpp"
-#include "../journal/journal.hpp"
+#include "../journal/migration.hpp"
 #include "../util/utf.hpp"
 #include "../../resources/resource.h"
 #include <commctrl.h>
+#include <shlobj.h>
+#include <windowsx.h>
 #include <wtsapi32.h>
 #include <cwchar>
 #include <memory>
@@ -14,7 +16,7 @@ constexpr size_t page_size = 32;
 constexpr UINT_PTR idle_timer = 1;
 const wchar_t* label(Integrity status) {
     constexpr Text names[]{Text::valid, Text::header, Text::malformed, Text::truncated,
-                           Text::link, Text::hash, Text::unsupported};
+                           Text::link, Text::hash, Text::unsupported, Text::invalid_signature, Text::incomplete_archive};
     return tr(names[static_cast<size_t>(status)]);
 }
 const wchar_t* label(History status) {
@@ -24,6 +26,8 @@ const wchar_t* label(History status) {
 }
 void require_valid_target(const Report& report) {
     if (report.status == Integrity::unsupported) throw Unsupported("Unsupported journal version or algorithm.");
+    if (report.status == Integrity::signature) throw Error("Invalid record signature.");
+    if (report.status == Integrity::incomplete) throw Error("This journal is incomplete.");
     require(report.status == Integrity::valid, "Journal integrity verification failed.");
 }
 std::wstring display_path(const Path& path) {
@@ -56,10 +60,45 @@ struct Dropped {
     HDROP handle;
     ~Dropped() { if (handle) DragFinish(handle); }
 };
-struct Row { Cursor start; Secret date; };
+struct Row { Cursor start; Secret date, title; EntryOrigin origin; };
+struct DraftCancelled {};
+
+class ProgressDialog {
+    IProgressDialog* dialog_{};
+public:
+    explicit ProgressDialog(HWND owner) {
+        if (FAILED(CoCreateInstance(CLSID_ProgressDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_IProgressDialog, reinterpret_cast<void**>(&dialog_))))
+            throw Error("Cannot display migration progress.");
+        dialog_->SetTitle(tr(Text::migrate));
+        dialog_->SetCancelMsg(tr(Text::migration_cancelled), nullptr);
+        dialog_->StartProgressDialog(owner, nullptr, PROGDLG_MODAL | PROGDLG_NOTIME | PROGDLG_NOMINIMIZE, nullptr);
+    }
+    ProgressDialog(const ProgressDialog&) = delete;
+    ~ProgressDialog() {
+        dialog_->StopProgressDialog();
+        dialog_->Release();
+    }
+    bool report(MigrationPhase phase, uint64_t done, uint64_t total) {
+        constexpr Text phases[]{Text::migration_check, Text::migration_copy, Text::migration_compare,
+                                Text::migration_publish};
+        if (dialog_->HasUserCancelled()) return false;
+        if (phase != previous_ || done == 0 || done == total) {
+            dialog_->SetLine(1, tr(phases[static_cast<size_t>(phase)]), FALSE, nullptr);
+            previous_ = phase;
+        }
+        dialog_->SetProgress64(done, std::max<uint64_t>(1, total));
+        return true;
+    }
+private:
+    MigrationPhase previous_ = MigrationPhase::publishing;
+};
 
 struct Window {
     HWND h{}, editor{}, heading{}, seal{}, list{}, body{}, previous{}, next{}, mode_line{}, status{}, trust_line{};
+    HWND title_edit{}, title_label{}, splitter{};
+    bool splitting = false;
+    int drag_offset = 0;
     HFONT font{};
     Config config;
     Preferences preferences = config.load(system_language());
@@ -75,7 +114,13 @@ struct Window {
 
     ~Window() { if (font) DeleteObject(font); }
     int px(int units) const { return MulDiv(units, static_cast<int>(GetDpiForWindow(h)), 96); }
-    bool has_draft() const { return editor && GetWindowTextLengthW(editor) != 0; }
+    bool draft_body() const { return editor && GetWindowTextLengthW(editor) != 0; }
+    bool has_draft() const { return draft_body() || (title_edit && GetWindowTextLengthW(title_edit) != 0); }
+    bool modern() const { return journal && last.protocol == Protocol::v2; }
+    bool security_editable() const {
+        return journal && journal->writable() && !journal->uncertain() &&
+               last.status == Integrity::valid && trusted_for_write(last.history);
+    }
     HWND control(const wchar_t* cls, DWORD style, int id, DWORD ex = 0) {
         HWND child = CreateWindowExW(ex, cls, L"", WS_CHILD | style, 0, 0, 1, 1, h,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
@@ -90,10 +135,10 @@ struct Window {
         if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, GetDpiForWindow(h)))
             replacement = CreateFontIndirectW(&metrics.lfMessageFont);
         if (!replacement) return;
-        for (auto child : {editor, heading, seal, list, body, previous, next, mode_line, status, trust_line}) {
+        for (auto child : {editor, heading, seal, list, body, previous, next, mode_line, status, trust_line, title_edit, title_label, splitter}) {
             if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(replacement), TRUE);
         }
-        if (list) SendMessageW(list, LB_SETITEMHEIGHT, 0, px(23));
+        if (list) SendMessageW(list, LB_SETITEMHEIGHT, 0, px(58));
         if (font) DeleteObject(font);
         font = replacement;
     }
@@ -116,8 +161,15 @@ struct Window {
         add_item(history, ID_JOURNAL_LOCK, Text::lock);
 
         auto security = add_menu(menu.get(), Text::security);
+        add_item(security, ID_SECURITY_INFO, Text::archive_settings);
         add_item(security, ID_SECURITY_CHANGE, Text::change_password);
+        add_item(security, ID_WRITE_ENABLE, Text::write_enable);
+        add_item(security, ID_WRITE_DISABLE, Text::write_disable);
+        add_item(security, ID_WRITE_CHANGE, Text::write_change);
+        add_item(security, ID_WRITE_RESET, Text::write_reset);
+        AppendMenuW(security, MF_SEPARATOR, 0, nullptr);
         add_item(security, ID_SECURITY_RESET, Text::reset);
+        add_item(add_menu(menu.get(), Text::tools), ID_MIGRATE, Text::migrate);
 
         auto settings = add_menu(menu.get(), Text::settings);
         auto language = add_menu(settings, Text::language);
@@ -140,6 +192,9 @@ struct Window {
         scale_font();
         heading = control(L"STATIC", WS_VISIBLE, 0);
         const DWORD edit_style = ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP;
+        title_label = control(L"STATIC", SS_NOPREFIX, 0);
+        title_edit = control(L"EDIT", WS_TABSTOP | ES_AUTOHSCROLL, ID_ENTRY_TITLE, WS_EX_CLIENTEDGE);
+        SendMessageW(title_edit, EM_SETLIMITTEXT, max_title, 0);
         editor = control(L"EDIT", edit_style, ID_EDITOR, WS_EX_CLIENTEDGE);
         SendMessageW(editor, EM_SETLIMITTEXT, max_text, 0);
         seal = control(L"BUTTON", WS_TABSTOP, ID_SEAL);
@@ -160,16 +215,100 @@ struct Window {
         int width = std::max(1, static_cast<int>(r.right) - 2 * m);
         int height = std::max(1, footer - top - px(8));
         MoveWindow(heading, m, px(12), width, px(25), TRUE);
-        MoveWindow(editor, m, top, width, height, TRUE);
-        int side = std::min(px(270), width / 2);
-        if (list) MoveWindow(list, m, top, side, height, TRUE);
-        if (body) MoveWindow(body, m + side + px(8), std::max(top, 0), std::max(1, width - side - px(8)), height, TRUE);
+        const int title_space = modern() ? px(52) : 0;
+        MoveWindow(title_label, m, top, width, px(20), TRUE);
+        MoveWindow(title_edit, m, top + px(20), width, px(26), TRUE);
+        if (editor) MoveWindow(editor, m, top + title_space, width, std::max(1, height - title_space), TRUE);
+        if (list && splitter && body) {
+            const int gap = px(12);
+            const int available = std::max(2, width - gap);
+            const auto [minimum, maximum] = pane_limits(available);
+            const int side = std::clamp(MulDiv(available, preferences.reading_split, 1000), minimum, maximum);
+            HDWP positions = BeginDeferWindowPos(3);
+            constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (positions) positions = DeferWindowPos(positions, list, nullptr, m, top, side, height, flags);
+            if (positions) positions = DeferWindowPos(positions, splitter, nullptr, m + side, top, gap, height, flags);
+            if (positions) positions = DeferWindowPos(positions, body, nullptr, m + side + gap, top,
+                                                      available - side, height, flags);
+            if (positions) EndDeferWindowPos(positions);
+        }
         MoveWindow(seal, r.right - m - px(156), footer, px(156), px(30), TRUE);
         MoveWindow(previous, r.right - m - px(200), footer, px(94), px(30), TRUE);
         MoveWindow(next, r.right - m - px(94), footer, px(94), px(30), TRUE);
         MoveWindow(mode_line, m, footer + px(36), width, px(21), TRUE);
         MoveWindow(status, m, footer + px(57), width, px(21), TRUE);
         MoveWindow(trust_line, m, footer + px(78), width, px(21), TRUE);
+    }
+    std::pair<int, int> pane_limits(int width) const {
+        return {std::min(px(180), width / 2), width - std::min(px(240), width / 2)};
+    }
+    void resize_panes(int position) {
+        RECT client{};
+        GetClientRect(h, &client);
+        const int available = std::max(2, static_cast<int>(client.right) - px(16) * 2 - px(12));
+        const auto [minimum, maximum] = pane_limits(available);
+        preferences.reading_split = std::clamp(MulDiv(std::clamp(position, minimum, maximum), 1000, available), 200, 750);
+        layout();
+    }
+    static LRESULT CALLBACK splitter_proc(HWND bar, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+        auto& window = *reinterpret_cast<Window*>(data);
+        switch (msg) {
+        case WM_GETDLGCODE: return DLGC_WANTARROWS;
+        case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
+        case WM_LBUTTONDOWN:
+            SetFocus(bar);
+            window.drag_offset = GET_X_LPARAM(lp);
+            window.splitting = true;
+            SetCapture(bar);
+            return 0;
+        case WM_MOUSEMOVE:
+            if (window.splitting && GetCapture() == bar) {
+                POINT cursor{GET_X_LPARAM(lp), 0};
+                MapWindowPoints(bar, window.h, &cursor, 1);
+                window.resize_panes(cursor.x - window.drag_offset - window.px(16));
+            }
+            return 0;
+        case WM_LBUTTONUP:
+        case WM_CANCELMODE:
+            if (GetCapture() == bar) ReleaseCapture();
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (std::exchange(window.splitting, false)) window.config.save(window.preferences);
+            return 0;
+        case WM_KEYDOWN:
+            if (wp == VK_LEFT || wp == VK_RIGHT) {
+                RECT r{};
+                GetWindowRect(bar, &r);
+                POINT p{r.left, r.top};
+                ScreenToClient(window.h, &p);
+                window.resize_panes(p.x - window.px(16) + window.px(wp == VK_LEFT ? -16 : 16));
+                window.config.save(window.preferences);
+                return 0;
+            }
+            break;
+        case WM_SETFOCUS: case WM_KILLFOCUS:
+            InvalidateRect(bar, nullptr, TRUE);
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            auto dc = BeginPaint(bar, &paint);
+            RECT r{};
+            GetClientRect(bar, &r);
+            FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW));
+            const LONG middle = r.right / 2;
+            RECT line{middle - 1, 0, middle + 1, r.bottom};
+            FillRect(dc, &line, GetSysColorBrush(COLOR_3DSHADOW));
+            if (GetFocus() == bar) DrawFocusRect(dc, &r);
+            EndPaint(bar, &paint);
+            return 0;
+        }
+        case WM_NCDESTROY: RemoveWindowSubclass(bar, splitter_proc, id); break;
+        }
+        return DefSubclassProc(bar, msg, wp, lp);
+    }
+    std::wstring policy_text() const {
+        return std::wstring(tr(Text::protocol)) + L" v" + std::to_wstring(static_cast<uint32_t>(last.protocol)) +
+               L"  |  " + tr(last.authenticated_sealing() ? Text::authenticated_sealing : Text::open_sealing);
     }
     void status_text() {
         if (!journal) {
@@ -188,10 +327,10 @@ struct Window {
         if (archive) {
             mode += L"  |  ";
             if (rows.empty()) mode += tr(Text::no_entries);
-            else mode += tr(Text::entries) + std::to_wstring(pages.back().count + 1) + L"–" +
-                         std::to_wstring(after_page.count);
+            else mode += tr(Text::entries) + std::to_wstring(page_entries(pages.back()) + 1) + L"–" +
+                         std::to_wstring(page_entries(after_page));
         }
-        mode += L"  |  " + name;
+        mode += L"  |  " + policy_text() + L"  |  " + name;
         const auto checks = std::wstring(tr(Text::public_chain)) + L": " + label(last.status) + L"  |  " +
                             tr(Text::authenticated) + L": " + tr(auth);
         const auto history = std::wstring(tr(Text::history)) + L": " + label(last.history);
@@ -200,13 +339,19 @@ struct Window {
         SetWindowTextW(trust_line, history.c_str());
     }
     bool can_seal() const {
-        return journal && journal->writable() && !journal->uncertain() && has_draft() &&
+        return journal && journal->writable() && !journal->uncertain() && draft_body() &&
                last.status == Integrity::valid && trusted_for_write(last.history);
     }
     void refresh() {
         const bool reading = archive.has_value();
         ShowWindow(editor, reading ? SW_HIDE : SW_SHOW);
         ShowWindow(seal, reading ? SW_HIDE : SW_SHOW);
+        ShowWindow(title_label, !reading && modern() ? SW_SHOW : SW_HIDE);
+        ShowWindow(title_edit, !reading && modern() ? SW_SHOW : SW_HIDE);
+        SetWindowTextW(title_label, tr(Text::entry_title));
+        SendMessageW(title_edit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tr(Text::entry_title)));
+        if (splitter) SetWindowTextW(splitter, tr(Text::splitter));
+        if (list) InvalidateRect(list, nullptr, TRUE);
         ShowWindow(previous, reading ? SW_SHOW : SW_HIDE);
         ShowWindow(next, reading ? SW_SHOW : SW_HIDE);
         if (!editor && journal) {
@@ -226,11 +371,18 @@ struct Window {
         SetWindowTextW(h, title.c_str());
         auto menu = GetMenu(h);
         for (auto cmd : {ID_FILE_CLOSE, ID_FILE_BACKUP, ID_JOURNAL_NEW, ID_JOURNAL_VERIFY, ID_JOURNAL_ARCHIVE,
-                         ID_SECURITY_RESET})
+                         ID_SECURITY_INFO})
             EnableMenuItem(menu, cmd, MF_BYCOMMAND | (journal ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem(menu, ID_JOURNAL_LOCK, MF_BYCOMMAND | (reading ? MF_ENABLED : MF_GRAYED));
-        const bool change = reading && journal->writable() && !journal->uncertain() && trusted_for_write(last.history);
-        EnableMenuItem(menu, ID_SECURITY_CHANGE, MF_BYCOMMAND | (change ? MF_ENABLED : MF_GRAYED));
+        auto enable = [&](int id, bool value) {
+            EnableMenuItem(menu, id, MF_BYCOMMAND | (value ? MF_ENABLED : MF_GRAYED));
+        };
+        const bool change = security_editable();
+        enable(ID_SECURITY_CHANGE, change);
+        enable(ID_SECURITY_RESET, journal && !modern());
+        enable(ID_WRITE_ENABLE, change && modern() && !last.authenticated_sealing());
+        for (auto id : {ID_WRITE_DISABLE, ID_WRITE_CHANGE, ID_WRITE_RESET})
+            enable(id, change && modern() && last.authenticated_sealing());
         CheckMenuItem(menu, ID_LANG_EN, MF_BYCOMMAND |
                       (preferences.language == Language::english ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(menu, ID_LANG_ZH, MF_BYCOMMAND |
@@ -254,6 +406,7 @@ struct Window {
         archive.reset();
         clear_page();
         if (body) { DestroyWindow(body); body = nullptr; }
+        if (splitter) { DestroyWindow(splitter); splitter = nullptr; }
         if (list) { DestroyWindow(list); list = nullptr; }
         pages.clear();
         after_page = {};
@@ -273,8 +426,9 @@ struct Window {
         return !has_draft() || confirm(h, tr(Text::discard_prompt), Text::discard);
     }
     void clear_draft() noexcept {
+        erase_control(title_edit);
         erase_control(editor);
-        if (has_draft()) {
+        if (draft_body()) {
             // A committed draft must never become eligible for another append.
             DestroyWindow(editor);
             editor = nullptr;
@@ -282,10 +436,20 @@ struct Window {
     }
     void save_draft() {
         if (!journal || !has_draft()) return;
+        require(draft_body(), "An entry needs a body before it can be sealed.");
         try {
+            last = journal->inspect(false);
+            require_valid_target(last);
+            if (!trusted_for_write(last.history)) throw HistoryBlocked(last.history);
+            std::optional<Passwords> credential;
+            if (last.authenticated_sealing()) {
+                credential = ask_passwords(h, IDD_PASSWORD, PasswordUse::writing);
+                if (!credential) throw DraftCancelled{};
+            }
             auto text = read_control(editor, max_text);
-            last = journal->append(text.view(), current_stamp(), &last);
-            text.clear();
+            auto title = modern() ? read_control(title_edit, max_title) : Secret{};
+            last = journal->seal_entry(text.view(), current_stamp(), title.view(),
+                                       credential ? credential->current.view() : View{}, &last);
         } catch (const HistoryBlocked& error) {
             last.history = error.status;
             refresh();
@@ -322,12 +486,14 @@ struct Window {
 
         std::unique_ptr<Journal> candidate;
         Report staged;
+        bool resumed_policy = false;
         auto check = [&](bool update) {
             staged = candidate->inspect(update);
             require_valid_target(staged);
         };
         if (!create) {
             candidate = std::make_unique<Journal>(target);
+            resumed_policy = candidate->resume_policy();
             check(false);
         }
         const bool draft = has_draft(), original = journal != nullptr;
@@ -336,7 +502,15 @@ struct Window {
         if (create) {
             auto password = ask_passwords(h, IDD_CREATE);
             if (!password) return;
-            Journal::create(target, password->replacement.view());
+            auto mode = choose_write_protection(h);
+            if (!mode) return;
+            std::optional<Passwords> writing;
+            if (*mode) {
+                writing = ask_passwords(h, IDD_CREATE, PasswordUse::writing);
+                if (!writing) return;
+            }
+            Journal::create(target, password->replacement.view(), writing ? writing->replacement.view() : View{});
+            writing.reset();
             password.reset();
             candidate = std::make_unique<Journal>(target);
             check(false);
@@ -357,6 +531,8 @@ struct Window {
                 journal = std::move(candidate);
                 last = staged;
             });
+        } catch (const DraftCancelled&) {
+            return;
         } catch (const Error& error) {
             if (!saved) throw;
             refresh();
@@ -375,6 +551,8 @@ struct Window {
         refresh();
         show_saved_failure();
         history_warning();
+        if (resumed_policy) notice(h, tr(Text::policy_resumed));
+        if (!modern()) notice(h, tr(Text::legacy_explain));
         SetFocus(editor);
     }
     void show_selected() {
@@ -387,6 +565,7 @@ struct Window {
         auto wide = to_wide(entry->text());
         if (!SetWindowTextW(body, wide_data(wide))) throw Error("Cannot display entry.");
     }
+    uint64_t page_entries(const Cursor& at) const { return modern() ? at.entries : at.count; }
     void page() {
         clear_page();
         Cursor at = pages.back();
@@ -394,13 +573,14 @@ struct Window {
             auto start = at;
             auto entry = archive->read(at);
             if (!entry) break;
-            rows.push_back({start, display_stamp(entry->stamp())});
+            const auto title = entry->title();
+            rows.push_back({start, display_stamp(entry->stamp()), title.empty() ? Secret{} : to_wide(title), entry->origin});
             auto added = SendMessageW(list, LB_ADDSTRING, 0, 0);
             if (added == LB_ERR || added == LB_ERRSPACE) throw Error("Cannot display archive page.");
         }
         after_page = at;
         EnableWindow(previous, pages.size() > 1);
-        EnableWindow(next, at.offset < archive->end());
+        EnableWindow(next, page_entries(at) < last.entries());
         if (!rows.empty()) {
             SendMessageW(list, LB_SETCURSEL, 0, 0);
             show_selected();
@@ -417,10 +597,19 @@ struct Window {
             SetBkMode(item.hDC, TRANSPARENT);
             SetTextColor(item.hDC, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
             if (font) SelectObject(item.hDC, font);
+            const auto& row = rows[item.itemID];
             RECT rect = item.rcItem;
-            rect.left += px(5);
-            DrawTextW(item.hDC, wide_data(rows[item.itemID].date), -1, &rect,
-                      DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            rect.left += px(6); rect.right -= px(6);
+            rect.top += px(2); rect.bottom = rect.top + px(17);
+            constexpr UINT format = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            DrawTextW(item.hDC, row.title.size() ? wide_data(row.title) : tr(Text::untitled), -1, &rect, format);
+            OffsetRect(&rect, 0, px(17));
+            DrawTextW(item.hDC, wide_data(row.date), -1, &rect, format);
+            if (row.origin != EntryOrigin::open) {
+                OffsetRect(&rect, 0, px(17));
+                DrawTextW(item.hDC, tr(row.origin == EntryOrigin::migrated ? Text::entry_migrated : Text::entry_signed),
+                          -1, &rect, format);
+            }
         }
         if (item.itemState & ODS_FOCUS) DrawFocusRect(item.hDC, &item.rcItem);
         RestoreDC(item.hDC, saved);
@@ -451,10 +640,13 @@ struct Window {
             passwords.reset();
             list = control(L"LISTBOX", WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY |
                            LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT, ID_LIST, WS_EX_CLIENTEDGE);
+            splitter = control(L"STATIC", WS_VISIBLE | WS_TABSTOP | SS_NOTIFY, ID_SPLITTER);
+            if (!SetWindowSubclass(splitter, splitter_proc, 1, reinterpret_cast<DWORD_PTR>(this)))
+                throw Error("Cannot create window control.");
             body = control(L"EDIT", WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
                            ES_AUTOVSCROLL | ES_READONLY, ID_BODY, WS_EX_CLIENTEDGE);
             SendMessageW(body, EM_SETLIMITTEXT, max_text, 0);
-            pages.push_back(Cursor{});
+            pages.push_back(journal->begin());
             page();
             refresh();
             SetFocus(list);
@@ -562,6 +754,82 @@ struct Window {
         persist();
         DestroyWindow(h);
     }
+    void migrate() {
+        std::unique_ptr<Journal> other;
+        Journal* source = journal.get();
+        if (source) {
+            const auto use_current = choose_migration_source(h);
+            if (!use_current) return;
+            if (!*use_current) source = nullptr;
+        }
+        if (!source) {
+            auto target = choose_journal(h, Picker::migration_source);
+            if (!target) return;
+            std::error_code ignored;
+            if (journal && std::filesystem::equivalent(*target, journal->directory(), ignored)) source = journal.get();
+            else {
+                other = std::make_unique<Journal>(*target);
+                source = other.get();
+            }
+        }
+        const auto report = source->inspect(false);
+        require_valid_target(report);
+        const auto versions = Migration::targets(report.protocol);
+        if (versions.empty()) { notice(h, tr(Text::migration_no_path)); return; }
+        if (!trusted_for_write(report.history))
+            throw Error("Migration source conflicts with local history or history is unavailable.");
+        const auto version = choose_migration_version(h, report.protocol, versions, report.history == History::no_baseline);
+        if (!version) return;
+        auto target = choose_journal(h, Picker::migration_target);
+        if (!target) return;
+        auto mode = choose_write_protection(h);
+        if (!mode) return;
+        auto read = ask_passwords(h, IDD_CREATE, PasswordUse::destination);
+        if (!read) return;
+        std::optional<Passwords> write;
+        if (*mode) {
+            write = ask_passwords(h, IDD_CREATE, PasswordUse::writing);
+            if (!write) return;
+        }
+        auto old = ask_passwords(h, IDD_PASSWORD, PasswordUse::source);
+        if (!old) return;
+        try {
+            ProgressDialog progress(h);
+            Migration::run(*source, *version, *target, old->current.view(), read->replacement.view(),
+                           write ? write->replacement.view() : View{},
+                           [&](MigrationPhase phase, uint64_t done, uint64_t total) {
+                               return progress.report(phase, done, total);
+                           });
+        } catch (const MigrationCancelled&) {
+            old.reset(); read.reset(); write.reset();
+            notice(h, tr(Text::migration_cancelled));
+            return;
+        }
+        old.reset(); read.reset(); write.reset();
+        other.reset();
+        if (confirm(h, tr(Text::migration_open), Text::open_button)) open_target(*target);
+    }
+    void change_policy(v2::PolicyAction action) {
+        if (!modern() || !security_editable()) return;
+        if (!confirm(h, tr(Text::policy_confirm), Text::ok)) return;
+        std::optional<Passwords> write;
+        if (action != v2::PolicyAction::disable) {
+            write = ask_passwords(h, action == v2::PolicyAction::change ? IDD_CHANGE : IDD_CREATE, PasswordUse::writing);
+            if (!write) return;
+        }
+        auto read = ask_passwords(h, IDD_PASSWORD);
+        if (!read) return;
+        try {
+            last = journal->change_policy(action, read->current.view(), write ? write->current.view() : View{},
+                                          write ? write->replacement.view() : View{});
+        } catch (...) {
+            refresh();
+            throw;
+        }
+        write.reset(); read.reset();
+        lock();
+        notice(h, tr(Text::policy_done));
+    }
     void command(int id, unsigned notification) {
         if (settings(id)) return;
         switch (id) {
@@ -589,7 +857,7 @@ struct Window {
             if (last.history == History::unavailable) notice(h, tr(Text::history_saved_failed));
             SetFocus(editor);
             break;
-        case ID_EDITOR:
+        case ID_EDITOR: case ID_ENTRY_TITLE:
             if (notification == EN_CHANGE) {
                 EnableWindow(seal, can_seal());
                 status_text();
@@ -598,12 +866,23 @@ struct Window {
             break;
         case ID_JOURNAL_VERIFY: if (journal) verify(); break;
         case ID_JOURNAL_ARCHIVE: open_archive(); break;
-        case ID_SECURITY_RESET: if (journal) reset_history(); break;
+        case ID_MIGRATE: migrate(); break;
+        case ID_SECURITY_INFO:
+            if (journal) {
+                const auto message = policy_text() + L"\n\n" + tr(modern() ? Text::security_explain : Text::legacy_explain);
+                notice(h, message.c_str());
+            }
+            break;
+        case ID_WRITE_ENABLE: change_policy(v2::PolicyAction::enable); break;
+        case ID_WRITE_DISABLE: change_policy(v2::PolicyAction::disable); break;
+        case ID_WRITE_CHANGE: change_policy(v2::PolicyAction::change); break;
+        case ID_WRITE_RESET: change_policy(v2::PolicyAction::reset); break;
+        case ID_SECURITY_RESET: if (journal && !modern()) reset_history(); break;
         case ID_SECURITY_CHANGE: {
-            if (!archive) return;
+            if (!security_editable()) return;
             auto pw = ask_passwords(h, IDD_CHANGE);
-            if (!pw || !archive) return;
-            try { archive->change_password(pw->current.view(), pw->replacement.view()); }
+            if (!pw) return;
+            try { journal->change_password(pw->current.view(), pw->replacement.view()); }
             catch (const HistoryBlocked& error) {
                 pw.reset();
                 last.history = error.status;
@@ -620,7 +899,7 @@ struct Window {
             try {
                 if (id == ID_LIST && notification == LBN_SELCHANGE) show_selected();
                 if (id == ID_PREV && pages.size() > 1) { pages.pop_back(); page(); }
-                if (id == ID_NEXT && after_page.offset < archive->end()) { pages.push_back(after_page); page(); }
+                if (id == ID_NEXT && page_entries(after_page) < last.entries()) { pages.push_back(after_page); page(); }
             } catch (const EntryAuthentication&) { reading_failed(Text::auth_failed); throw; }
               catch (...) { reading_failed(Text::auth_none); throw; }
             break;
@@ -657,7 +936,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MEASUREITEM: {
             auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-            if (item.CtlID == ID_LIST) { item.itemHeight = w->px(23); return TRUE; }
+            if (item.CtlID == ID_LIST) { item.itemHeight = w->px(58); return TRUE; }
             break;
         }
         case WM_DRAWITEM:
@@ -696,6 +975,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENDSESSION:
             if (wp) {
                 w->clear_reading();
+                erase_control(w->title_edit);
                 erase_control(w->editor);
                 w->remember_bounds();
                 w->config.save(w->preferences);
@@ -705,12 +985,15 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (w->registered) WTSUnRegisterSessionNotification(h);
             DragAcceptFiles(h, FALSE);
             w->clear_reading();
+            erase_control(w->title_edit);
             erase_control(w->editor);
             PostQuitMessage(0);
             return 0;
         }
-    } catch (const Authentication&) { notice(h, tr(Text::unable_unlock)); }
-      catch (const HistoryBlocked&) { w->history_warning(); }
+    } catch (const DraftCancelled&) {}
+      catch (const WritingAuthentication&) { notice(h, tr(Text::write_auth_failed)); }
+      catch (const Authentication&) { notice(h, tr(Text::unable_unlock)); }
+      catch (const HistoryBlocked& err) { w->last.history = err.status; w->refresh(); w->history_warning(); }
       catch (const Error& err) { show_error(h, err.what()); }
       catch (...) { notice(h, tr(Text::unknown_error)); }
     if (msg == WM_CREATE) return -1;

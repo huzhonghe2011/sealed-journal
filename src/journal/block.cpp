@@ -24,31 +24,78 @@ void local_fields(const Stamp& s, SYSTEMTIME& local) {
     WipeOnExit wipe_ft(ft);
     require(FileTimeToSystemTime(&ft, &local) != FALSE, "Invalid entry timestamp.");
 }
-struct PayloadFields { Stamp stamp; View text; };
-PayloadFields parse_payload(View v) {
+struct PayloadFields { Stamp stamp; View text, title; };
+PayloadFields parse_payload(View v, bool allow_v2 = false) {
     Reader r(v);
-    require(r.u32() == 1, "Unsupported payload version.");
+    const auto version = r.u32();
+    require(version == 1 || (version == 2 && allow_v2), "Unsupported payload version.");
     Stamp stamp{r.u64(), r.i32()};
     WipeOnExit wipe_stamp(stamp);
     SYSTEMTIME fields{};
     WipeOnExit wipe_fields(fields);
     local_fields(stamp, fields);
+    View title;
+    if (version == 2) {
+        title = r.take(r.u32());
+        require(equal(title, normalized_title(title)), "Invalid entry title.");
+    }
     auto text = r.take(r.u32());
     validate_text(text);
     require(r.u32() == 0, "Unsupported payload extension.");
     r.end();
-    return {stamp, text};
+    return {stamp, text, title};
 }
 }
 Stamp Entry::stamp() const {
-    auto fields = parse_payload(payload.view());
+    auto fields = parse_payload(payload.view(), true);
     WipeOnExit wipe(fields);
     return fields.stamp;
 }
 View Entry::text() const {
-    auto fields = parse_payload(payload.view());
+    auto fields = parse_payload(payload.view(), true);
     WipeOnExit wipe(fields);
     return fields.text;
+}
+
+View Entry::title() const {
+    auto fields = parse_payload(payload.view(), true);
+    WipeOnExit wipe(fields);
+    return fields.title;
+}
+View normalized_title(View title) {
+    if (title.empty()) return {};
+    require(title.size() <= max_title, "Entry title exceeds 1024 UTF-8 bytes.");
+    auto wide = to_wide(title);
+    const auto is_space = [](wchar_t ch) {
+        return (ch >= 9 && ch <= 13) || ch == 0x20 || ch == 0x85 || ch == 0xa0 || ch == 0x1680 ||
+               (ch >= 0x2000 && ch <= 0x200a) || ch == 0x2028 || ch == 0x2029 || ch == 0x202f ||
+               ch == 0x205f || ch == 0x3000;
+    };
+    const std::wstring_view text(wide_data(wide));
+    if (std::all_of(text.begin(), text.end(), is_space)) return {};
+    require(std::none_of(text.begin(), text.end(), [](wchar_t ch) {
+        return ch < 32 || (ch >= 0x7f && ch <= 0x9f) || ch == 0x2028 || ch == 0x2029;
+    }), "Invalid entry title.");
+    return title;
+}
+Secret encode_payload_v2(Stamp stamp, View text, View title) {
+    validate_text(text);
+    title = normalized_title(title);
+    WipeOnExit wipe_stamp(stamp);
+    SYSTEMTIME fields{};
+    WipeOnExit wipe_fields(fields);
+    local_fields(stamp, fields);
+    Secret payload(28 + title.size() + text.size());
+    Writer p(payload.out());
+    p.u32(2); p.u64(stamp.utc); p.i32(stamp.offset_minutes);
+    p.u32(static_cast<uint32_t>(title.size())); p.put(title);
+    p.u32(static_cast<uint32_t>(text.size())); p.put(text); p.u32(0); p.end();
+    return payload;
+}
+void validate_payload_v2(View payload) {
+    require(Reader(payload).u32() == 2, "Unsupported payload version.");
+    auto fields = parse_payload(payload, true);
+    WipeOnExit wipe(fields);
 }
 
 Stamp current_stamp() {

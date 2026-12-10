@@ -1,4 +1,24 @@
-# v1.1.0 变更清单
+# Sealed Journal 版本变更
+
+## v1.2.0
+
+基线 `23a61c1ba8ad48cabf7605ef3dcd1c0111b396c1`。按既有 v1.x 发布编号提升次版本，存档协议独立编号为 v2。[简体中文与英文 Release 更新日志](docs/releases/v1.2.0.md)
+
+| 状态 | 文件 | 变更 |
+| --- | --- | --- |
+| 新增 | `src/journal/protocol.hpp`、`src/journal/v2.cpp`、`src/journal/v2.hpp` | 协议分发、v2 文件格式和角色隔离、Ed25519 签名、策略机、加密条目。 |
+| 新增 | `src/journal/migration.cpp`、`src/journal/migration.hpp`、`src/journal/staging.cpp`、`src/journal/staging.hpp` | 升级路径注册、流式迁移及验收、独立检查点、暂存和原子发布。 |
+| 新增 | `tests/v2_codec_tests.cpp`、`tests/v2_tests.cpp` | 安全向量、兼容、错误与故障路径、双架构 v2 夹具。 |
+| 新增 | `docs/protocol-v1.md`、`docs/protocol-v2.md`、`docs/user-guide.md`、`docs/releases/v1.2.0.md` | 归档原 v1 规范，新增 v2、双语指南与发布说明。 |
+| 修改 | `src/journal/block.cpp`、`src/journal/block.hpp`、`src/journal/journal.cpp`、`src/journal/journal.hpp`、`src/journal/checkpoint.cpp`、`src/journal/checkpoint.hpp` | 保留 v1 编码，使同一归档服务分发 v2 请求，增加标题、写入身份、检查点与候选策略恢复。 |
+| 修改 | `src/crypto/crypto.cpp`、`src/util/types.hpp`、`src/util/file.cpp`、`src/util/config.cpp`、`src/util/config.hpp` | v2 的大小边界，明确写入错误，保存分栏比例。 |
+| 修改 | `src/gui/main_window.cpp`、`src/gui/dialogs.cpp`、`src/gui/dialogs.hpp`、`src/gui/strings.cpp`、`src/gui/strings.hpp` | 可选标题、阅读分栏、双语安全菜单和带进度的迁移。 |
+| 修改 | `resources/app.manifest`、`resources/app.rc`、`resources/resource.h`、`.gitignore` | 应用版本、控件资源与暂存文件忽略规则。 |
+| 修改 | `build.ps1`、`.github/workflows/build-release.yml`、`tests/main.cpp`、`tests/test.hpp`、`tests/journal_tests.cpp`、`tests/v11_tests.cpp` | 保留 v1 测试，新增 v2 入口、原生 CI 两向互读和双语发行材料。 |
+| 修改 | `README.md`、`SECURITY.md`、`TESTING.md`、`CHANGES.md` | 使用、构建、威胁边界、测试状态和文件清单。 |
+| 删除 | 无 | — |
+
+## v1.1.0 变更清单
 
 上游基线为 `71f618188ee5a40306b055946d617faf19b82ec2`。原生 Win32、C++20、静态 libsodium 和 v1 归档编码继续使用。窗口标题、菜单和文件属性的应用版本更新为 v1.1.0。
 

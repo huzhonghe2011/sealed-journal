@@ -12,6 +12,7 @@ struct Preferences {
     bool remember_placement = true;
     std::optional<RECT> placement;
     bool maximized = false;
+    int reading_split = 360; // Thousandths of the available reading width.
 };
 Language system_language() noexcept;
 class Config {

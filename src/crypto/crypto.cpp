@@ -33,7 +33,7 @@ Hash digest(View bytes) {
     return hash;
 }
 Bytes encrypt(View key, const Nonce& nonce, View plain, View ad) {
-    require(key.size() == 32 && plain.size() <= max_text + 24u, "Invalid AEAD input.");
+    require(key.size() == 32 && plain.size() <= max_text + max_title + 28u, "Invalid AEAD input.");
     Bytes cipher(plain.size() + tag_size);
     unsigned long long size{};
     if (crypto_aead_xchacha20poly1305_ietf_encrypt(cipher.data(), &size, plain.data(), plain.size(),
@@ -43,7 +43,7 @@ Bytes encrypt(View key, const Nonce& nonce, View plain, View ad) {
 }
 Secret decrypt(View key, const Nonce& nonce, View cipher, View ad) {
     require(key.size() == 32 && cipher.size() > tag_size &&
-            cipher.size() <= max_text + 24u + tag_size, "Invalid AEAD input.");
+            cipher.size() <= max_text + max_title + 28u + tag_size, "Invalid AEAD input.");
     Secret plain(cipher.size() - tag_size);
     unsigned long long size{};
     if (crypto_aead_xchacha20poly1305_ietf_decrypt(plain.data(), &size, nullptr, cipher.data(),

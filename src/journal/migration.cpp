@@ -103,9 +103,6 @@ void Migration::v1_to_v2(Journal& source, const Path& target, View old_password,
     valid_source(current);
     require(current.prefix == before.prefix && current.binding == before.binding,
             "Archive or local history changed. Review it again.");
-    // The target's independent history is persisted before the same-volume rename.
-    const Checkpoints checkpoint(source.checkpoints_, stage.target(), v2::identity(header), 2);
-    checkpoint.store(state, true);
-    stage.publish();
+    Checkpoints::publish_new(source.checkpoints_, stage, v2::identity(header), state);
 }
 } // namespace ej

@@ -18,6 +18,7 @@ public:
     Staging& operator=(const Staging&) = delete;
     const Path& target() const { return target_; }
     const Path& temp() const { return temp_; }
+    void require_vacant_target() const;
     void publish();
 };
 } // namespace ej

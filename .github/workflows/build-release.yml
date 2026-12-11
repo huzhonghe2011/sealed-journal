@@ -1,4 +1,4 @@
-name: Windows build and release
+name: Windows build and release packages
 
 on:
   pull_request:
@@ -133,42 +133,48 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Package both releases and compute SHA-256
-        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+      - name: Verify PE versions, package both architectures and compute SHA-256
+        if: ${{ !github.event.deleted }}
         shell: pwsh
         run: |
-          $workspace = $env:GITHUB_WORKSPACE
-          $outputDir = Join-Path $workspace 'release'
+          $outputDir = Join-Path $env:GITHUB_WORKSPACE 'release'
           New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+          $version = (Get-Item -LiteralPath 'dist/x64/Journal.exe').VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match the executable version v$version."
+          }
 
-          $checksums = @('x64', 'arm64' | ForEach-Object {
-            $ErrorActionPreference = 'Stop'
-            $arch = $_
-            $name = "Journal-windows-$arch.zip"
+          $checksums = foreach ($arch in @('x64', 'arm64')) {
+            $exe = Get-Item -LiteralPath "dist/$arch/Journal.exe"
+            $info = $exe.VersionInfo
+            $fixedFile = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+            $fixedProduct = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+            if ($info.ProductVersion -cne $version -or $info.FileVersion -cne $version -or
+                $fixedFile -ne "$version.0" -or $fixedProduct -ne "$version.0") {
+              throw "Inconsistent PE versions in $($exe.FullName)."
+            }
+
+            $name = "Journal-v$version-windows-$arch.zip"
             $zip = Join-Path $outputDir $name
-            $exe = Join-Path $workspace "dist/$arch/Journal.exe"
-            $license = Join-Path $workspace 'third_party/sodium/libsodium-LICENSE.txt'
-            Compress-Archive -LiteralPath @($exe, $license, (Join-Path $workspace 'LICENSE')) -DestinationPath $zip -Force
+            $license = 'third_party/sodium/libsodium-LICENSE.txt'
+            Compress-Archive -LiteralPath @($exe.FullName, $license, 'LICENSE') -DestinationPath $zip -Force
             $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $name"
-          })
-
-          if ($checksums.Count -ne 2) { throw 'Expected a checksum for each ZIP.' }
+          }
           $sums = Join-Path $outputDir 'SHA256SUMS.txt'
           [IO.File]::WriteAllLines($sums, [string[]]($checksums | Sort-Object))
 
-      - name: Transfer release files
-        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+      - name: Upload candidate packages for maintainer review
+        if: ${{ !github.event.deleted }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: journal-release
           path: |
-            release/Journal-windows-x64.zip
-            release/Journal-windows-arm64.zip
+            release/Journal-v*-windows-*.zip
             release/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
-          overwrite: true
 
   arm64-tests:
     needs: build
@@ -236,43 +242,3 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'x64 could not read the ARM64 v1 archive.' }
           & $x64 consume-v2 fixtures/from-arm64-v2
           if ($LASTEXITCODE -ne 0) { throw 'x64 could not read the ARM64 v2 archive.' }
-
-  release:
-    needs: [build, arm64-tests, x64-interop]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    runs-on: windows-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Check out tagged release notes
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download release files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: journal-release
-          path: release
-
-      - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $notes = Join-Path 'docs/releases' "$env:GITHUB_REF_NAME.md"
-          if (!(Test-Path -LiteralPath $notes -PathType Leaf)) { throw "Missing release notes for $env:GITHUB_REF_NAME." }
-
-          $releaseArgs = @(
-            'release', 'create', $env:GITHUB_REF_NAME,
-            '--repo', $env:GITHUB_REPOSITORY,
-            '--verify-tag',
-            '--title', "Sealed Journal $env:GITHUB_REF_NAME",
-            '--notes-file', $notes,
-            'release/Journal-windows-x64.zip',
-            'release/Journal-windows-arm64.zip',
-            'release/SHA256SUMS.txt'
-          )
-          gh @releaseArgs
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }

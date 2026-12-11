@@ -2,6 +2,8 @@
 #include "../src/journal/migration.hpp"
 #include "../src/journal/staging.hpp"
 #include "../src/util/utf.hpp"
+#include "../src/gui/strings.hpp"
+#include <dpapi.h>
 
 namespace ej::test {
 namespace {
@@ -151,6 +153,131 @@ void policy_recovery(const Path& root) {
               "Resumed policy failed exact history verification or was replayed.");
     }
 }
+void publication_failure(const Path& root) {
+    const auto target = root / L"retry creation", db = root / L"creation retry history";
+    {
+        Staging stage(target);
+        const auto fresh = v2::generate();
+        const auto initial = v2::genesis(fresh.header, fresh.owner.signing_seed(), {});
+        const auto cursor = v2::parse(fresh.header, v2::begin(), initial).next;
+        const auto id = v2::identity(fresh.header);
+        write_new_file(stage.temp() / L"keys.dat", v2::encode_keys(fresh.header, fresh.owner, reading));
+        auto data = v2::encode_header(fresh.header, FileKind::data);
+        data.insert(data.end(), initial.begin(), initial.end());
+        write_new_file(stage.temp() / L"journal.dat", data);
+        // The same commit step as Journal::create, with a handle that denies the rename.
+        File pin(stage.temp(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+        rejects<FileError>([&] { Checkpoints::publish_new(db, stage, id, cursor); },
+                           "Publishing succeeded while the staging directory was pinned.");
+        check(!std::filesystem::exists(target), "A failed rename published a target.");
+        for (const auto& file : std::filesystem::directory_iterator(db))
+            check(file.path().extension() != L".identity", "A failed rename left an identity binding.");
+    }
+    Journal::create(target, reading, {}, db);
+    Journal journal(target, db);
+    check(journal.inspect().history == History::matched, "Same-name journal creation retry was not anchored.");
+}
+Path install_pending_identity(const Path& target, const Path& db, const PublicKey& key) {
+    // Model a process stopped after persisting its reservation, using a real DPAPI blob.
+    const auto directory = resolved_directory(target);
+    const auto& native = directory.native();
+    const auto path_id = digest({reinterpret_cast<const Byte*>(native.data()), native.size() * sizeof(wchar_t)});
+    char hex[65]{};
+    sodium_bin2hex(hex, sizeof hex, path_id.data(), path_id.size());
+    const auto file = db / (std::wstring(hex, hex + 64) + L".identity");
+    Bytes bytes(72);
+    Writer record(bytes);
+    record.literal("EJPN"); record.u32(2); record.put(path_id); record.put(key); record.end();
+    DATA_BLOB input{static_cast<DWORD>(bytes.size()), bytes.data()}, protected_record{};
+    check(CryptProtectData(&input, L"Test reservation", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                           &protected_record) != FALSE, "Cannot protect test reservation.");
+    Bytes encoded(protected_record.pbData, protected_record.pbData + protected_record.cbData);
+    LocalFree(protected_record.pbData);
+    write_atomic(file, encoded);
+    return file;
+}
+void publication_recovery(const Path& root) {
+    const auto db = root / L"publication history";
+    const auto target = root / L"interrupted target", parked = root / L"parked target";
+    const auto foreign = root / L"foreign target";
+    Journal::create(target, reading, {}, db);
+    Journal::create(foreign, reading, {}, root / L"other history");
+    const auto original = Journal(target, db).inspect();
+    const auto binding = install_pending_identity(target, db, original.binding);
+    auto reservation = snapshot(binding);
+    const auto original_keys = snapshot(target / L"keys.dat"), original_data = snapshot(target / L"journal.dat");
+
+    std::filesystem::rename(target, parked);
+    std::filesystem::rename(foreign, target);
+    {
+        Journal other(target, db);
+        check(other.verify().history == History::identity, "An interrupted publication accepted another archive.");
+        rejects<HistoryBlocked>([&] { other.append(body, sample_time); }, "Another archive bypassed the reservation.");
+    }
+    check(snapshot(binding) == reservation, "An identity mismatch changed the reservation.");
+    std::filesystem::rename(target, foreign);
+    std::filesystem::rename(parked, target);
+    check(Journal(target, db).verify().history == History::matched && snapshot(binding) != reservation,
+          "Reopening the published archive did not finalize the reservation.");
+
+    std::filesystem::rename(target, parked);
+    const auto committed = snapshot(binding);
+    rejects<IdentityChanged>([&] { Journal::create(target, reading, {}, db); },
+                             "A vacant but trusted target was rebound.");
+    check(snapshot(binding) == committed && !std::filesystem::exists(target), "A trusted binding was modified.");
+    std::filesystem::rename(parked, target);
+    check(snapshot(target / L"keys.dat") == original_keys && snapshot(target / L"journal.dat") == original_data,
+          "Publication recovery modified the archive.");
+
+    const auto retry = root / L"unpublished reservation";
+    Journal::create(retry, reading, {}, db);
+    const auto retry_id = Journal(retry, db).inspect().binding;
+    const auto retry_binding = install_pending_identity(retry, db, retry_id);
+    reservation = snapshot(retry_binding);
+    std::filesystem::rename(retry, parked);
+    {
+        File pin(retry_binding, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
+        rejects<FileError>([&] { Journal::create(retry, reading, {}, db); },
+                           "Journal was published when DPAPI path reservation could not be written.");
+        check(!std::filesystem::exists(retry) && snapshot(retry_binding) == reservation,
+              "A failed reservation write changed the binding or published the archive.");
+    }
+    Journal::create(retry, next_reading, {}, db);
+    Journal journal(retry, db);
+    check(journal.inspect().history == History::matched && journal.inspect().binding != retry_id,
+          "A vacant target with an interrupted reservation could not be safely reused.");
+}
+void backup_names(const Path& root) {
+    const auto target = root / L"backup source", db = root / L"backup history";
+    Journal::create(target, reading, {}, db);
+    Journal journal(target, db);
+    journal.append(body, sample_time);
+    const auto prefix = journal.inspect().prefix;
+    for (const auto* name : {L".journal-stage-backup", L".JoUrNaL-StAgE-Mixed"}) {
+        const auto dest = root / name;
+        std::string message;
+        try { journal.backup(dest); }
+        catch (const FormatError& error) { message = error.what(); }
+        check(message == "Backup folder names cannot begin with .journal-stage-." && !std::filesystem::exists(dest),
+              "Reserved backup name was accepted or gave the wrong error.");
+        gui::set_language(Language::english);
+        check(gui::error_text(message) == L"Backup folder names cannot begin with .journal-stage-.",
+              "Incorrect English backup error.");
+        gui::set_language(Language::chinese);
+        check(gui::error_text(message) == L"备份文件夹名称不能以 .journal-stage- 开头。",
+              "Incorrect Chinese backup error.");
+        gui::set_language(Language::english);
+    }
+    const auto dest = root / L"ordinary backup";
+    journal.backup(dest);
+    Journal restored(dest, root / L"new Windows profile history");
+    auto archive = restored.unlock(reading);
+    auto at = restored.begin();
+    const auto entry = archive.read(at);
+    check(entry && equal(entry->text(), body) && at == prefix && !archive.read(at) &&
+          restored.inspect().history == History::matched, "Ordinary encrypted backup did not restore.");
+}
 void process_interruption(const Path& root) {
     const auto target = root / L"process interruption";
     check(CreateDirectoryW(target.c_str(), nullptr) != FALSE, "Cannot create process interruption fixture.");
@@ -246,6 +373,44 @@ void migrations(const Path& root) {
         });
     }, "Migration suppressed an injected disk-full error.");
     check(disk_failure && !std::filesystem::exists(target), "Disk failure published a destination.");
+    const auto original_digest = [&] {
+        File file(path / L"journal.dat", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING);
+        return digest(read_bounded(file, 12u << 20));
+    };
+    const auto source_hash = original_digest();
+    std::optional<File> blocked_stage;
+    rejects<FileError>([&] {
+        Migration::run(source, Protocol::v2, target, reading, next_reading, writing, [&](auto phase, auto, auto) {
+            if (phase == MigrationPhase::publishing) {
+                for (const auto& item : std::filesystem::directory_iterator(root)) {
+                    if (staged_directory_name(item.path())) {
+                        blocked_stage.emplace(item.path(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+                        break;
+                    }
+                }
+                check(blocked_stage.has_value(), "Cannot pin migration staging directory.");
+            }
+            return true;
+        });
+    }, "Migration published despite a denied rename.");
+    blocked_stage.reset();
+    check(!std::filesystem::exists(target), "Failed migration published a directory.");
+    bool contested = false;
+    rejects<FormatError>([&] {
+        Migration::run(source, Protocol::v2, target, reading, next_reading, writing, [&](auto phase, auto, auto) {
+            if (phase == MigrationPhase::publishing) {
+                contested = CreateDirectoryW(target.c_str(), nullptr) != FALSE;
+                if (contested) write_new_file(target / L"competitor.txt", body);
+            }
+            return true;
+        });
+    }, "Migration accepted a competing destination.");
+    check(contested && equal(snapshot(target / L"competitor.txt"), body), "Migration touched the competing directory.");
+    check(original_digest() == source_hash && snapshot(path / L"keys.dat") == original_keys,
+          "Failed publication modified the migration source.");
+    check(DeleteFileW((target / L"competitor.txt").c_str()) && RemoveDirectoryW(target.c_str()),
+          "Cannot remove the competing directory fixture.");
     Migration::run(source, Protocol::v2, target, reading, next_reading, writing);
     check(source.inspect().prefix == before.prefix && snapshot(path / L"keys.dat") == original_keys,
           "Migration modified the source.");
@@ -272,6 +437,11 @@ void v2_tests(const Path& root) {
     std::cout << "[pass] v2 credentials, historical signatures, rollbacks and password changes\n";
     policy_recovery(root);
     std::cout << "[pass] v2 anchored policy crash recovery\n";
+    publication_failure(root);
+    publication_recovery(root);
+    std::cout << "[pass] failed publication retry, interrupted reservation and committed path identity\n";
+    backup_names(root);
+    std::cout << "[pass] reserved backup names, bilingual errors and encrypted restore\n";
     migrations(root);
     process_interruption(root);
     std::cout << "[pass] v1-to-v2 streaming migration, cancellation and local checkpoint\n";

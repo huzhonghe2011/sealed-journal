@@ -32,7 +32,7 @@ constexpr Translation texts[] = {
     {L"Remember window size and position", L"记住窗口大小和位置"},
     {L"&Help", L"帮助(&H)"},
     {L"&About", L"关于(&A)"},
-    {L"Sealed Journal 1.2.0\nArchive protocols v1 and v2\n\nDraft while locked. Unlock to read history.", L"封存日记 1.2.0\n支持存档协议 v1 和 v2\n\n锁定时可撰写草稿，解锁后可阅读历史。"},
+    {L"Sealed Journal 2.0.0\nArchive protocols v1 and v2\n\nDraft while locked. Unlock to read history.", L"封存日记 2.0.0\n支持存档协议 v1 和 v2\n\n锁定时可撰写草稿，解锁后可阅读历史。"},
     {L"Write a new entry", L"撰写新日记"},
     {L"Archive", L"历史日记"},
     {L"Seal entry (Ctrl+S)", L"封存日记 (Ctrl+S)"},
@@ -294,6 +294,9 @@ constexpr ErrorTranslation errors[] = {
     {"Unsupported v2 record type.", L"不支持的 v2 记录类型。"},
     {"Cannot display migration progress.", L"无法显示迁移进度。"},
     {"An entry needs a body before it can be sealed.", L"请输入正文后再封存日记。"},
+    {"Backup folder names cannot begin with .journal-stage-.", L"备份文件夹名称不能以 .journal-stage- 开头。"},
+    {"New journal identity already has a local checkpoint.", L"新日记身份已有本地检查点。"},
+    {"The journal directory was created, but local history could not be finalized. Reopen it to retry.", L"日记目录已创建，但本地历史未能完成提交。请重新打开日记以重试。"},
 };
 Language active = Language::english;
 }

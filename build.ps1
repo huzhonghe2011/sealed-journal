@@ -74,7 +74,7 @@ foreach ($arch in $architectures) {
     $include = Join-Path $prefix 'include'
     $lib = Join-Path $prefix 'lib/libsodium.a'
     foreach ($item in @((Join-Path $include 'sodium.h'), $lib)) {
-        if (-not (Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing $item. See README.md." }
+        if (-not (Test-Path -LiteralPath $item -PathType Leaf)) { throw "Missing $item. See docs/BUILD.md." }
     }
     $build = Join-Path $buildRoot $arch
     $dist = Join-Path $distRoot $arch

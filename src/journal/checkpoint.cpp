@@ -1,4 +1,5 @@
 #include "checkpoint.hpp"
+#include "staging.hpp"
 #include "v2.hpp"
 #include <dpapi.h>
 
@@ -48,17 +49,20 @@ void protect(const Path& path, Bytes bytes) {
                           &encrypted.value)) throw Error("Cannot protect local history.");
     write_atomic(path, encrypted.view());
 }
-struct BoundIdentity { uint32_t version; PublicKey key; };
+struct BoundIdentity { uint32_t version; PublicKey key; bool pending; };
 std::optional<BoundIdentity> path_identity(const Path& file, const Hash& id) {
     auto bytes = read_protected(file);
     if (!bytes) return std::nullopt;
     Reader r(*bytes);
-    r.literal("EJLP");
+    const auto magic = r.take(4);
+    const bool pending = equal(magic, ascii("EJPN"));
     const auto version = r.u32();
-    require((version == 1 || version == 2) && equal(r.take(32), id), "Invalid local path identity.");
+    require(((version == 1 || version == 2) && equal(magic, ascii("EJLP"))) || (version == 2 && pending),
+            "Invalid local path identity.");
+    require(equal(r.take(32), id), "Invalid local path identity.");
     const auto key = r.fixed<32>();
     r.end();
-    return BoundIdentity{version, key};
+    return BoundIdentity{version, key, pending};
 }
 }
 Checkpoints::Checkpoints(const Path& root, const Path& archive_directory, const PublicKey& key, uint32_t version)
@@ -99,27 +103,55 @@ std::optional<Cursor> Checkpoints::known() const {
             (cursor.count || cursor == Cursor{}), "Invalid local checkpoint boundary.");
     return cursor;
 }
+void Checkpoints::write_cursor(const Cursor& cursor) const {
+    Bytes bytes(version_ == 1 ? 88 : 152);
+    Writer w(bytes);
+    w.literal("EJCP"); w.u32(version_); w.put(key_);
+    w.u64(cursor.offset); w.u64(cursor.count); w.put(cursor.head);
+    if (version_ == 2) {
+        w.u64(cursor.entries); w.u64(cursor.epoch); w.u64(cursor.policy_offset); w.u64(cursor.imports_remaining); w.put(cursor.writer);
+    }
+    w.end();
+    protect(cursor_file_, std::move(bytes));
+}
+void Checkpoints::bind_path(bool pending) const {
+    Bytes bytes(72);
+    Writer w(bytes);
+    w.literal(pending ? "EJPN" : "EJLP"); w.u32(version_); w.put(path_id_); w.put(key_); w.end();
+    protect(path_file_, std::move(bytes));
+}
 void Checkpoints::store(const Cursor& cursor, bool update_cursor, bool replace_identity) const {
     const auto binding = path_identity(path_file_, path_id_);
     if (binding && (binding->key != key_ || binding->version != version_) &&
         (!replace_identity || binding->version == 2 || version_ == 2)) throw IdentityChanged();
-    if (update_cursor) {
-        Bytes bytes(version_ == 1 ? 88 : 152);
-        Writer w(bytes);
-        w.literal("EJCP"); w.u32(version_); w.put(key_);
-        w.u64(cursor.offset); w.u64(cursor.count); w.put(cursor.head);
-        if (version_ == 2) {
-            w.u64(cursor.entries); w.u64(cursor.epoch);
-            w.u64(cursor.policy_offset); w.u64(cursor.imports_remaining); w.put(cursor.writer);
-        }
-        w.end();
-        protect(cursor_file_, std::move(bytes));
+    // Reopening a verified archive can finish publication. Commit its binding
+    // before allowing the caller to advance the cursor or write to the archive.
+    if (binding && binding->pending) bind_path(false);
+    if (update_cursor) write_cursor(cursor);
+    if (replace_identity || !binding) bind_path(false);
+}
+void Checkpoints::publish_new(const Path& root, Staging& stage, const PublicKey& key, const Cursor& cursor) {
+    const Checkpoints checkpoint(root, stage.target(), key, 2);
+    const auto binding = path_identity(checkpoint.path_file_, checkpoint.path_id_);
+    if (binding && !binding->pending) throw IdentityChanged();
+    stage.require_vacant_target();
+    require(!read_protected(checkpoint.cursor_file_), "New journal identity already has a local checkpoint.");
+    checkpoint.write_cursor(cursor);
+    // Block other identities while publishing. Only a vacant destination permits
+    // a new attempt to supersede a reservation left by an unfinished publication.
+    checkpoint.bind_path(true);
+    try {
+        stage.publish();
+    } catch (...) {
+        // The store lock is still held, and this attempt owns the provisional binding.
+        DeleteFileW(checkpoint.path_file_.c_str());
+        throw;
     }
-    if (!replace_identity && binding) return;
-    Bytes bytes(72);
-    Writer w(bytes);
-    w.literal("EJLP"); w.u32(version_); w.put(path_id_); w.put(key_); w.end();
-    protect(path_file_, std::move(bytes));
+    try {
+        checkpoint.bind_path(false);
+    } catch (...) {
+        throw Error("The journal directory was created, but local history could not be finalized. Reopen it to retry.");
+    }
 }
 History compare_history(const Cursor& current, const Cursor& known, bool found_known_boundary) {
     if (current.count < known.count) return History::rollback;

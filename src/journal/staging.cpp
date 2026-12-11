@@ -6,8 +6,7 @@ Staging::Staging(const Path& requested) {
     require(absolute.has_filename() && absolute.filename() != L"." && absolute.filename() != L".." &&
             !staged_directory_name(absolute), "Choose a new journal directory name.");
     target_ = resolved_directory(absolute.parent_path()) / absolute.filename();
-    const DWORD attributes = GetFileAttributesW(target_.c_str());
-    require(attributes == INVALID_FILE_ATTRIBUTES && missing(GetLastError()), "Choose a new journal directory name.");
+    require_vacant_target();
     temp_ = temporary_name(target_.parent_path(), L".journal-stage-");
     if (!CreateDirectoryW(temp_.c_str(), nullptr)) throw FileError("Cannot create staging directory.", GetLastError());
 }
@@ -19,6 +18,10 @@ Staging::~Staging() {
             RemoveDirectoryW(temp_.c_str());
         } catch (...) {}
     }
+}
+void Staging::require_vacant_target() const {
+    const DWORD attributes = GetFileAttributesW(target_.c_str());
+    require(attributes == INVALID_FILE_ATTRIBUTES && missing(GetLastError()), "Choose a new journal directory name.");
 }
 void Staging::publish() {
     if (!MoveFileExW(temp_.c_str(), target_.c_str(), MOVEFILE_WRITE_THROUGH))

@@ -117,10 +117,7 @@ void Journal::create(const Path& requested, View password, View write_password, 
         check.unlock(password);
         if (!write_password.empty()) check.writer_seed(h, report, write_password);
     }
-    // A unique, verified archive is anchored before it is made visible.
-    const Checkpoints checkpoint(checkpoint_dir, stage.target(), v2::identity(h), 2);
-    checkpoint.store(state, true);
-    stage.publish();
+    Checkpoints::publish_new(checkpoint_dir, stage, v2::identity(h), state);
 }
 Protocol Journal::protocol() { return file_protocol(file_, FileKind::data); }
 Cursor Journal::begin() { return protocol() == Protocol::v1 ? Cursor{} : v2::begin(); }
@@ -529,6 +526,8 @@ Report Journal::reset_history(const Report& confirmed) {
 }
 void Journal::backup(const Path& requested) {
     if (uncertain_) throw Error("Previous write outcome uncertain. Reopen and inspect the archive before retrying.");
+    const auto target = long_path(requested);
+    require(!staged_directory_name(target), "Backup folder names cannot begin with .journal-stage-.");
     File source_keys(directory_ / L"keys.dat", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
     const bool modern = protocol() == Protocol::v2;
     if (modern) paired_v2_keys(source_keys, v2_header());
@@ -543,7 +542,7 @@ void Journal::backup(const Path& requested) {
         if (!trusted_for_write(report.history)) throw HistoryBlocked(report.history);
     }
     if (writable_) file_.flush();
-    auto dest = new_directory(requested);
+    const auto dest = new_directory(target);
     auto temp = temporary_name(dest.parent_path(), L".journal-backup-");
     if (!CreateDirectoryW(temp.c_str(), nullptr)) throw Error("Cannot create staging directory.");
     try {

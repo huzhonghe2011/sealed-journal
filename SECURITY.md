@@ -21,7 +21,11 @@
 
 本机第一次打开、换机或本地锚点丢失后，无法仅靠存档确认整个已知历史。在缺少可信外部证据的另一台设备上，一个一致的旧副本或用新密钥生成的整个替代存档可能通过内部校验。DPAPI 也无法抵御控制 Windows 用户、管理员或操作系统的对手。恶意软件可观察输入、截取进程内存或重建本地信任。加密和签名无法阻止文件被删除或因设备故障丢失。加密的标题、正文和时间不阻止从文件大小、文件日期、记录数、顺序、可见封存模式和迁移来源推断活动。
 
-存储可靠性取决于文件系统、驱动与设备兑现刷盘和改名承诺。断电或强制终止可能留下加密暂存文件、候选密钥或未完全写入的尾块。保留原目录、可用的本地锚点和候选文件，优先从完整可信的副本恢复。参见[中英文操作与恢复指南](docs/user-guide.md)。旧版程序不能解释 v2 的签名与策略。
+存储可靠性取决于文件系统、驱动与设备兑现刷盘和改名承诺。断电或强制终止可能留下加密暂存文件、候选密钥或未完全写入的尾块。保留原目录、可用的本地锚点和候选文件，优先从完整可信的副本恢复。参见[备份、恢复与换机](README.md#备份恢复与换机)。旧版程序不能解释 v2 的签名与策略。
+
+新建或迁移在目录改名前保存目标游标和 DPAPI 路径预留，在改名成功后提交正式路径绑定。如果中断时目标仍空缺，可以重试同名目录。若目标已生成，重新打开并通过历史核验可以完成仍待提交的绑定。路径预留也会拒绝不同身份，正式绑定和游标会继续保护已知历史。确认源或目标存档安全，并确认没有进程在使用后，可清理由失败操作遗留的加密 `.journal-stage-*` 目录。已知路径保留正式绑定时，使用新的文件夹名或恢复同一可信档案。v1.2.0 遗留的路径绑定使用正式记录格式，程序会继续按正式绑定处理。
+
+如果封存结果不确定，保留草稿，重新打开并读取最后一条后再决定是否重试。策略变更中断时保留 `policy.pending`、加密数据和本地检查点。阅读改密失败时保存 `keys.dat` 和所有 `keys.pending-*`，在副本上核验及恢复。
 
 ### v2 敏感内存
 
@@ -32,7 +36,8 @@
 - The reading password unwraps the X25519 reader and a separate Ed25519 owner key. The writing password unwraps only the active writing key and is verified for every authenticated seal. The owner signs policy changes and imports. Authenticated entries keep the writer and epoch they originally used. Imported entries attest to a verified migration, with no claim about the original author.
 - Changing or resetting the writing password rotates its key. The regular change also requires the old writing password. Reading-password changes rewrap the same keys. An attacker holding the old reading wrapper and its password, or the underlying secrets, can still read or exercise owner authority. Use a separately keyed archive for future entries after a reader/owner key compromise.
 - A Windows user-scope DPAPI checkpoint binds the archive identity, policy and known history. The archive alone cannot prove completeness on first use or when its external anchor is unavailable. Same-user malware, administrators and OS compromise can bypass local protections. Deletion and storage failure can destroy data. Public metadata includes lengths, order, policy, migration provenance and filesystem times.
-- Keep verified encrypted backups and the reading password. Preserve the original files and local checkpoint after a failure. An interrupted policy update can resume only from the exact signed, checkpointed candidate. See the [user guide](docs/user-guide.md#english) and [v2 wire specification](docs/protocol-v2.md).
+- Creation and migration reserve the identity in DPAPI before renaming the staged directory. A vacant target allows an unfinished attempt to be retried. Reopening the same archive and verifying its history can finalize an interrupted publication at an occupied target. Different identities and attempts to replace a committed binding are rejected. Bindings left by v1.2.0 use the committed format and are still treated as committed. Remove abandoned encrypted staging folders only after confirming that the archive is safe and the folders are no longer in use.
+- Keep verified encrypted backups and the reading password. Preserve the original files and local checkpoint after a failure. After an uncertain seal, reopen and check the last entry before retrying. Retain `policy.pending` for an interrupted policy update, which can resume only from the exact signed, checkpointed candidate. If changing the reading password failed, preserve `keys.dat` and any `keys.pending-*` and verify recovery on a copy. See the [user guide](README.en.md#backup-restore-and-move-to-a-new-device) and [v2 wire specification](docs/protocol-v2.md).
 
 ## v1 兼容性与原有敏感内存机制
 

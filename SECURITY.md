@@ -1,5 +1,13 @@
 # 威胁模型与内存清理 · Security model
 
+## 2.1.0 本机记录与只读边界
+
+- 在 %LOCALAPPDATA%\SealedJournal\checkpoints 下，每份 .location 文件按规范路径摘要命名。当前 Windows 用户的 DPAPI 保护完整路径、协议、存档身份和一次打开的随机标识。旧 .identity 仍只存路径摘要和身份。发现身份冲突时不以新日记覆盖旧关联。目录名和文件名不得含需要对本机用户保密的信息。手动复制路径会写入系统剪贴板。
+- 忘记位置或回收成功后，只清除对应的正式路径绑定和位置记录。此路径原有的替换告警随之消失。同一身份的历史检查点仍可检测从其他位置打开的旧副本。未完成的发布预留不会被清除。仅在确认原目录仍空缺、记录代次及绑定匹配时重试回收后的清理。若原位置已重新使用，不要手动删除本机文件来消除提示。
+- 扫描只检查现有文件及身份，不解密条目、不续办中断操作。备份检查单独以只读方式打开副本，比较源身份和已备份的记录边界，使用备份阅读密码解密抽看的范围。两条路径都不建立或推进本机历史。正常打开可能推进历史并完成先前已授权的设置变更。无旧记录时新建的比对起点不能证明副本最新。
+- 标题与日期组合筛选只在解锁的阅读会话中逐条读取。应用不将检索条件、匹配信息或解密标题日期写入索引、配置或日志。锁定时销毁控件、清掉查询和结果，操作系统的剪贴板、输入法、分页与转储仍有下述边界。
+- 回收只面向支持回收的本机固定磁盘，使用 Windows Shell 的回收操作。确认码只用于防误触。目录内其他文件也会移动。外部进程可在最后一次复核和 Shell 操作之间更改路径，请勿同时操作测试目录。回收不是安全擦除，回收站也可能被清空。
+
 ## v2 凭据与可信历史
 
 | 凭据 | 用途 |
@@ -33,6 +41,9 @@
 
 ## English security summary
 
+- Per-user DPAPI protects complete paths in separate .location records. Legacy .identity files still contain path digests. Forgetting or confirmed recycling removes that folder association and its location record, ending replacement warnings based on the old path. Identity-based checkpoints remain. Cleanup retries require a vacant path and matching record generation and binding. A copied path can remain in clipboard history. Other processes may change a path between the last check and the Shell operation. Recycling moves the entire folder and does not securely erase it.
+- Location scans and read-only backup checks do not resume policy changes or update local trust. The backup check compares the saved identity and record boundary and verifies entries through the selected number. Search terms and decrypted metadata are session-only. Locking clears them. Native controls, paging, dumps and input methods remain outside complete application control.
+
 - The reading password unwraps the X25519 reader and a separate Ed25519 owner key. The writing password unwraps only the active writing key and is verified for every authenticated seal. The owner signs policy changes and imports. Authenticated entries keep the writer and epoch they originally used. Imported entries attest to a verified migration, with no claim about the original author.
 - Changing or resetting the writing password rotates its key. The regular change also requires the old writing password. Reading-password changes rewrap the same keys. An attacker holding the old reading wrapper and its password, or the underlying secrets, can still read or exercise owner authority. Use a separately keyed archive for future entries after a reader/owner key compromise.
 - A Windows user-scope DPAPI checkpoint binds the archive identity, policy and known history. The archive alone cannot prove completeness on first use or when its external anchor is unavailable. Same-user malware, administrators and OS compromise can bypass local protections. Deletion and storage failure can destroy data. Public metadata includes lengths, order, policy, migration provenance and filesystem times.
@@ -50,7 +61,7 @@
 - 检查点读取和更新使用当前用户的 **CryptProtectData / CryptUnprotectData**，并设置 **CRYPTPROTECT_UI_FORBIDDEN**。独占打开 **history.lock** 串行化读取基准、扫描、提交和更新。争用或不可读取时明确显示不可用。在可写档案上，仅在对应数据刷盘后记录新基准。
 - 启动验证无既有基准时会单独显示。相同基准正常通过。有合法扩展时，扫到的同一记录边界、偏移和链头都必须匹配。较短前缀、相同数量的不同历史、较长但既有边界不匹配的分支，以及原路径上的身份变化都阻止追加。DPAPI 或存储失败也会阻止追加。仍可验证结构或解锁检查完整的密文记录。
 - 文件写入且 **FlushFileBuffers** 返回成功后，使用刷盘的同目录临时文件和 **MoveFileExW** 原子替换检查点。若日记已提交而检查点更新失败，草稿已经封存，下一次验证可根据旧锚点确认合法扩展。若日记写入或刷盘本身返回失败，应用保留草稿并禁止再次提交，直到重新打开并检查当前档案。
-- **安全 → 重建本地信任基准** 会显示当前块数和检查点状态，并要求单独确认。确认后再次比较存档公钥、前缀和当时的历史状态，再更新信任记录。此操作会接受当前历史及其可能存在的缺失或变化。原 v1 数据文件不会被修复或截短。
+- **安全 → 重设 v1 本机比对记录** 会显示当前块数和检查点状态，并要求单独确认。确认后再次比较存档公钥、前缀和当时的历史状态，再更新信任记录。此操作会接受当前历史及其可能存在的缺失或变化。原 v1 数据文件不会被修复或截短。
 
 ### v1 对手与边界
 

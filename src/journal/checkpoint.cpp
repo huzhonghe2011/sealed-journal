@@ -1,4 +1,6 @@
 #include "checkpoint.hpp"
+#include "locations.hpp"
+#include <cstring>
 #include "staging.hpp"
 #include "v2.hpp"
 #include <dpapi.h>
@@ -26,11 +28,11 @@ File lock_store(const Path& root) {
     // Exclusive for the full check/write/update transaction, including other copies of the archive.
     return File(root / L"history.lock", GENERIC_READ | GENERIC_WRITE, 0, OPEN_ALWAYS);
 }
-std::optional<Bytes> read_protected(const Path& path) {
+std::optional<Bytes> read_protected(const Path& path, size_t limit = 152) {
     Bytes encoded;
     try {
         File file(path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
-        encoded = read_bounded(file, 16 * 1024);
+        encoded = read_bounded(file, limit + 16 * 1024);
     } catch (const FileError& e) {
         if (e.code == ERROR_FILE_NOT_FOUND) return std::nullopt;
         throw;
@@ -39,7 +41,7 @@ std::optional<Bytes> read_protected(const Path& path) {
     ProtectedBlob decrypted;
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
                             &decrypted.value)) throw Error("Cannot decrypt local history.");
-    require(decrypted.value.cbData <= 152, "Invalid local history.");
+    require(decrypted.value.cbData <= limit, "Invalid local history.");
     return Bytes(decrypted.view().begin(), decrypted.view().end());
 }
 void protect(const Path& path, Bytes bytes) {
@@ -157,5 +159,134 @@ History compare_history(const Cursor& current, const Cursor& known, bool found_k
     if (current.count < known.count) return History::rollback;
     if (current.count == known.count) return current == known ? History::matched : History::replaced;
     return found_known_boundary ? History::extended : History::fork;
+}
+} // namespace ej
+
+namespace ej {
+namespace {
+Hash location_id(const Path& resolved) {
+    const auto& name = resolved.native();
+    return digest({reinterpret_cast<const Byte*>(name.data()), name.size() * sizeof(wchar_t)});
+}
+Path location_file(const Path& root, const Path& path) {
+    return root / (hex(location_id(path)) + L".location");
+}
+// Keep legacy EJLP / EJPN and both cursor formats unchanged. One independently
+// replaceable DPAPI blob per path lets a damaged item fail in isolation.
+void write_location(const Path& file, const Location& item, bool pending) {
+    const auto& name = item.path.native();
+    Bytes bytes(68 + name.size() * sizeof(wchar_t));
+    Writer w(bytes);
+    w.literal("EJLC"); w.u32(1); w.u32(static_cast<uint32_t>(item.protocol));
+    w.put(item.binding); w.put(item.generation); w.u32(pending ? 1 : 0); w.u32(static_cast<uint32_t>(name.size()));
+    w.put({reinterpret_cast<const Byte*>(name.data()), name.size() * sizeof(wchar_t)});
+    w.end();
+    protect(file, std::move(bytes));
+}
+std::optional<Location> decode_location(const Path& file, bool* retry = nullptr) {
+    auto bytes = read_protected(file, 80 * 1024);
+    if (!bytes) return {};
+    Reader r(*bytes);
+    r.literal("EJLC");
+    require(r.u32() == 1, "Invalid local history.");
+    const auto protocol = r.u32();
+    require(protocol == 1 || protocol == 2, "Invalid local history.");
+    auto binding = r.fixed<32>();
+    auto generation = r.fixed<16>();
+    const auto pending = r.u32();
+    require(pending <= 1, "Invalid local history.");
+    if (retry) *retry = pending != 0;
+    const auto length = r.u32();
+    require(length && length <= 32767, "Invalid local history.");
+    auto raw = r.take(length * sizeof(wchar_t));
+    r.end();
+    std::wstring name(length, L'\0');
+    std::memcpy(name.data(), raw.data(), raw.size());
+    require(name.starts_with(L"\\\\?\\") && name.find(L'\0') == name.npos &&
+            location_file(file.parent_path(), name) == file, "Invalid local history.");
+    return Location{Path(name), static_cast<Protocol>(protocol), binding, generation};
+}
+void check_binding(const std::optional<BoundIdentity>& saved, const Location& item) {
+    if (saved && (saved->pending || saved->key != item.binding ||
+                  saved->version != static_cast<uint32_t>(item.protocol))) throw IdentityChanged();
+}
+void remove_local_file(const Path& path) {
+    if (!DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+        throw Error("Local history is unavailable.");
+}
+}
+Location remember_location(const Path& root, const Path& resolved, const Report& report) {
+    require(report.status == Integrity::valid && report.paired &&
+            resolved.native().starts_with(L"\\\\?\\") && resolved.native().size() <= 32767,
+            "Invalid local history.");
+    const auto lock = lock_store(root);
+    const auto id = location_id(resolved);
+    Location item{resolved, report.protocol, report.binding, random_array<16>()};
+    const auto bound = path_identity(root / (hex(id) + L".identity"), id);
+    check_binding(bound, item);
+    const auto file = location_file(root, resolved);
+    // Read-only first use may have no durable cursor or path binding.
+    if (!bound) {
+        if (auto previous = decode_location(file); previous && !same_archive(*previous, report))
+            throw IdentityChanged();
+    }
+    write_location(file, item, false);
+    return item;
+}
+LocationList list_locations(const Path& root) {
+    LocationList result;
+    if (root.empty()) throw Error("Local history is unavailable.");
+    std::error_code ec;
+    auto files = std::filesystem::directory_iterator(root, ec);
+    if (ec == std::errc::no_such_file_or_directory) return result;
+    if (ec) throw Error("Local history is unavailable.");
+    for (const auto& file : files) {
+        if (file.path().extension() != L".location") continue;
+        try {
+            bool pending = false;
+            if (auto item = decode_location(file.path(), &pending)) {
+                if (pending) result.retry.push_back(*item);
+                result.items.push_back(std::move(*item));
+            }
+        } catch (const Error&) { ++result.unreadable; }
+    }
+    std::sort(result.items.begin(), result.items.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+    return result;
+}
+std::optional<Location> saved_location(const Path& root, const Path& resolved) {
+    const auto lock = lock_store(root);
+    auto item = decode_location(location_file(root, resolved));
+    if (item) {
+        const auto id = location_id(resolved);
+        check_binding(path_identity(root / (hex(id) + L".identity"), id), *item);
+    }
+    return item;
+}
+bool mark_cleanup_pending(const Path& root, const Location& expected) noexcept {
+    try {
+        const auto lock = lock_store(root);
+        const auto file = location_file(root, expected.path);
+        if (decode_location(file) != expected || !vacant_location(expected.path)) return false;
+        const auto id = location_id(expected.path);
+        check_binding(path_identity(root / (hex(id) + L".identity"), id), expected);
+        write_location(file, expected, true);
+        return true;
+    } catch (...) { return false; }
+}
+void forget_location(const Path& root, const Location& expected, Cleanup why) {
+    const auto lock = lock_store(root);
+    const auto file = location_file(root, expected.path);
+    const auto current = decode_location(file);
+    if (!current) return; // Never follow a stale request into a new, binding-only publication.
+    if (*current != expected) throw IdentityChanged();
+    const auto id = location_id(expected.path);
+    const auto path = root / (hex(id) + L".identity");
+    const auto binding = path_identity(path, id);
+    check_binding(binding, expected);
+    if (why == Cleanup::recycled && !vacant_location(expected.path)) throw IdentityChanged();
+    // Keep the retry token until the binding is gone. No cursor filename is
+    // derived here. Another successful open creates a fresh generation.
+    if (binding) remove_local_file(path);
+    remove_local_file(file);
 }
 } // namespace ej

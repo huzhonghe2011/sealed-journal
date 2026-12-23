@@ -104,7 +104,9 @@ void journal_tests(const Path& root) {
     overwrite_fixture(keys, encode_keys(foreign));
     {
         Journal j(dir, dir.parent_path() / L"test-history");
-        check(j.verify().status == Integrity::valid, "Public verification depended on keys.");
+        const auto unpaired = j.verify();
+        check(unpaired.status == Integrity::valid && !unpaired.paired && unpaired.history == History::unchecked,
+              "A public-only scan must not claim that the files match.");
         rejects<FormatError>([&]{ j.append(ascii("fixture"),sample_time); }, "Mismatched key file accepted.");
         check(valid == snapshot(dat), "Mismatched append changed data.");
     }

@@ -79,11 +79,12 @@ bool confirm(HWND owner, const wchar_t* message, Text accept) {
     const TASKDIALOG_BUTTON buttons[]{{IDYES, tr(accept)}, {IDCANCEL, tr(Text::cancel)}};
     return task(owner, message, buttons, IDCANCEL, TD_WARNING_ICON) == IDYES;
 }
-DraftChoice ask_draft(HWND owner, bool has_original) {
-    const TASKDIALOG_BUTTON labels[]{{IDYES, tr(Text::draft_save)}, {IDNO, tr(Text::draft_discard)},
-                                    {IDCANCEL, tr(Text::draft_cancel)}};
+DraftChoice ask_draft(HWND owner, bool has_original, bool closing) {
+    const TASKDIALOG_BUTTON labels[]{{IDYES, tr(closing ? Text::save_first : Text::draft_save)},
+                                    {IDNO, tr(closing ? Text::discard : Text::draft_discard)},
+                                    {IDCANCEL, tr(closing ? Text::cancel : Text::draft_cancel)}};
     const auto buttons = std::span(labels).subspan(has_original ? 0 : 1);
-    const auto content = tr(has_original ? Text::draft_switch : Text::draft_without_original);
+    const auto content = tr(closing ? Text::closing_draft : has_original ? Text::draft_switch : Text::draft_without_original);
     switch (task(owner, content, buttons, IDCANCEL, TD_WARNING_ICON)) {
     case IDYES: return DraftChoice::save;
     case IDNO: return DraftChoice::discard;
@@ -121,13 +122,15 @@ INT_PTR CALLBACK password_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         const bool unlocking = state.resource == IDD_PASSWORD, creating = state.resource == IDD_CREATE;
         const bool writing = state.use == PasswordUse::writing, source = state.use == PasswordUse::source;
         const bool destination = state.use == PasswordUse::destination;
-        SetWindowTextW(h, tr(writing ? Text::write_password : source ? Text::source_password :
+        SetWindowTextW(h, tr(state.use == PasswordUse::backup ? Text::copy_password :
+                            writing ? Text::write_password : source ? Text::source_password :
                             destination ? Text::target_password_title :
                             unlocking ? Text::unlock_title : creating ? Text::create_button : Text::change_title));
         SetDlgItemTextW(h, IDC_CURRENT_LABEL, tr(writing ? Text::write_password : source ? Text::source_password : Text::read_password));
         SetDlgItemTextW(h, IDC_NEW_LABEL, tr(writing ? Text::new_write_password : Text::new_read_password));
         SetDlgItemTextW(h, IDC_CONFIRM_LABEL, tr(writing ? Text::confirm_write_password : Text::confirm_read_password));
-        SetDlgItemTextW(h, IDOK, tr(unlocking ? Text::unlock_button : creating ? Text::create_button : Text::change_button));
+        SetDlgItemTextW(h, IDOK, tr(creating || (writing && unlocking) ? Text::proceed :
+                                    unlocking ? Text::unlock_button : Text::change_button));
         SetDlgItemTextW(h, IDCANCEL, tr(Text::cancel));
         return TRUE;
     }

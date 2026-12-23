@@ -12,12 +12,18 @@ struct Report {
     Integrity status = Integrity::valid;
     uint64_t error_offset = 0;
     History history = History::unchecked;
+    bool paired = false; // A public scan can succeed even if keys.dat does not match.
     PublicKey public_key{};
     Hash binding{};
     Protocol protocol = Protocol::v1;
     bool authenticated_sealing() const { return prefix.writer != PublicKey{}; }
     uint64_t entries() const { return protocol == Protocol::v1 ? prefix.count : prefix.entries; }
 };
+struct Backup {
+    Path path;
+    Report source;
+};
+enum class ReadOnly { copy, probe };
 struct WritingAuthentication : Authentication {};
 struct HistoryBlocked : Error {
     History status;
@@ -50,6 +56,7 @@ class Journal {
     History update_history(const Checkpoints&, const Report&) noexcept;
 public:
     explicit Journal(const Path&);
+    Journal(const Path&, ReadOnly);
     Journal(const Path&, const Path& checkpoint_directory);
     Journal(const Journal&) = delete;
     Journal& operator=(const Journal&) = delete;
@@ -74,7 +81,7 @@ public:
     Report seal_entry(View text, Stamp, View title, View write_password, Report* checked = nullptr);
     Archive unlock(View password, Report* result = nullptr, bool update = true);
     Report reset_history(const Report& confirmed);
-    void backup(const Path& new_directory);
+    Backup backup(const Path& new_directory);
 };
 class Archive {
     friend class Journal;

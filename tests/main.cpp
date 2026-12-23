@@ -30,6 +30,7 @@ int wmain(int argc, wchar_t** argv) {
         v11_tests(fixtures.path);
         v2_codec_tests(); std::cout << "[pass] v2 wire codec and signing vectors\n";
         v2_tests(fixtures.path);
+        v21_tests(fixtures.path);
         return 0;
     } catch (const ej::Error& e) { std::cerr << "[fail] " << e.what() << '\n'; }
       catch (...) { std::cerr << "[fail] unexpected exception\n"; }

@@ -1,10 +1,12 @@
 #include "journal.hpp"
+#include "commit.hpp"
 #include "staging.hpp"
 #include <memory>
 
 namespace ej {
 namespace {
 std::unique_ptr<Checkpoints> open_history(const Path& root, const Path& dir, const PublicKey& pub, Protocol version = Protocol::v1) {
+    if (root.empty()) return {};
     try { return std::make_unique<Checkpoints>(root, dir, pub, static_cast<uint32_t>(version)); }
     catch (...) { return {}; }
 }
@@ -63,6 +65,17 @@ Journal::Journal(const Path& dir, const Path& checkpoint_dir, bool staging)
         require(staging || (!staged_directory_name(dir) && !staged_directory_name(directory_)),
                 "This journal is an unfinished staging directory.");
         return open_data();
+    }()) {}
+Journal::Journal(const Path& dir, ReadOnly mode)
+    : directory_(resolved_directory(dir)), writable_(false), file_([&] {
+        require(!staged_directory_name(dir) && !staged_directory_name(directory_),
+                "This journal is an unfinished staging directory.");
+        require_files(directory_);
+        // A probe may coexist with the application's open writer. A backup check
+        // excludes writers for its entire lifetime. Neither has a history root.
+        return File(directory_ / L"journal.dat", GENERIC_READ,
+                    mode == ReadOnly::probe ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ,
+                    OPEN_EXISTING);
     }()) {}
 File Journal::open_data() {
     require_files(directory_);
@@ -231,7 +244,9 @@ Report Journal::evaluate(const PublicKey& pub, const Checkpoints* store, bool up
     bool found = false;
     auto report = scan(known, found);
     if (report.status == Integrity::valid) require(report.binding == pub, "Journal and keys do not match.");
-    report.history = known ? compare_history(report.prefix, *known, found) : status;
+    report.paired = true;
+    report.history = report.status == Integrity::valid ?
+        (known ? compare_history(report.prefix, *known, found) : status) : History::unchecked;
     if (store && update && !uncertain_ && report.status == Integrity::valid && trusted_for_write(report.history))
         report.history = update_history(*store, report);
     return report;
@@ -242,7 +257,7 @@ Report Journal::verify() {
     catch (const Error&) {
         bool found = false;
         auto report = scan(std::nullopt, found);
-        report.history = History::unavailable;
+        report.history = History::unchecked;
         if (report.protocol == Protocol::v2 && report.status == Integrity::valid) {
             try { inspect(false); }
             catch (const Unsupported&) { report.status = Integrity::unsupported; }
@@ -296,14 +311,7 @@ Report Journal::seal_entry(View text, Stamp stamp, View title, View write_passwo
     Hash head{};
     std::copy_n(record.end() - head.size(), head.size(), head.begin());
     const Cursor committed{checked_add(report.prefix.offset, record.size()), report.prefix.count + 1, head};
-    file_.seek(report.prefix.offset);
-    try {
-        file_.write(record);
-        file_.flush();
-    } catch (...) {
-        uncertain_ = true;
-        throw Error("Commit uncertain. Keep the draft, reopen and inspect the last entry before retrying.");
-    }
+    durable_append(file_, report.prefix.offset, record, uncertain_);
     report.prefix = committed;
     // Following the commit, every checkpoint failure is advisory. Never throw back to the editor.
     try {
@@ -327,15 +335,7 @@ Report Journal::commit_v2(const v2::Header& header, const Checkpoints& store, Re
         write_atomic(pending, record);
         store.store(next, true);
     }
-    try {
-        file_.seek(report.prefix.offset);
-        file_.write(record);
-        file_.flush();
-    } catch (...) {
-        uncertain_ = true;
-        throw Error(policy ? "Policy commit uncertain. Preserve the files and restore only a trusted complete archive." :
-                            "Commit uncertain. Keep the draft, reopen and inspect the last entry before retrying.");
-    }
+    durable_append(file_, report.prefix.offset, record, uncertain_, policy);
     report.prefix = next;
     report.history = History::matched;
     if (policy) DeleteFileW(pending.c_str());
@@ -524,7 +524,7 @@ Report Journal::reset_history(const Report& confirmed) {
     report.history = History::matched;
     return report;
 }
-void Journal::backup(const Path& requested) {
+Backup Journal::backup(const Path& requested) {
     if (uncertain_) throw Error("Previous write outcome uncertain. Reopen and inspect the archive before retrying.");
     const auto target = long_path(requested);
     require(!staged_directory_name(target), "Backup folder names cannot begin with .journal-stage-.");
@@ -535,6 +535,7 @@ void Journal::backup(const Path& requested) {
     bool found = false;
     auto report = scan(std::nullopt, found);
     require_valid(report);
+    report.paired = true;
     if (modern) {
         auto store = open_history(checkpoints_, directory_, report.binding, Protocol::v2);
         report = evaluate(report.binding, store.get(), false);
@@ -542,7 +543,8 @@ void Journal::backup(const Path& requested) {
         if (!trusted_for_write(report.history)) throw HistoryBlocked(report.history);
     }
     if (writable_) file_.flush();
-    const auto dest = new_directory(target);
+    const auto dest = new_directory(resolved_directory(target.parent_path()) / target.filename());
+    Backup result{dest, report};
     auto temp = temporary_name(dest.parent_path(), L".journal-backup-");
     if (!CreateDirectoryW(temp.c_str(), nullptr)) throw Error("Cannot create staging directory.");
     try {
@@ -562,6 +564,7 @@ void Journal::backup(const Path& requested) {
         }
         publish_directory(temp, dest);
     } catch (...) { remove_staging(temp); throw; }
+    return result;
 }
 
 namespace {

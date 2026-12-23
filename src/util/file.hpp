@@ -10,6 +10,7 @@ struct FileError : Error {
     DWORD code;
     FileError(const char* message, DWORD value) : Error(message), code(value) {}
 };
+std::wstring display_path(const Path&);
 Path long_path(const Path&);
 Path resolved_directory(const Path&);
 Path local_data_directory();

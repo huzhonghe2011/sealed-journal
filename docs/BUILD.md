@@ -52,4 +52,6 @@ $env:LLVM_MINGW_ROOT = 'C:\tools\llvm-mingw'
 
 GitHub Actions 构建两个架构，核验 PE 的字符串和数字版本，生成 `journal-release` 构建产物。正式标签构建还检查标签与 EXE 的版本一致。原生 x64、原生 ARM64 及双向互读作业都应通过，再采用同一个已验收提交的包。
 
-v2.0.0 对应 `Journal-v2.0.0-windows-x64.zip`、`Journal-v2.0.0-windows-arm64.zip` 和 `SHA256SUMS.txt`。每个 ZIP 含对应的 `Journal.exe`、项目 `LICENSE` 和 `libsodium-LICENSE.txt`。自行打包时沿用该布局，并用 `Get-FileHash -Algorithm SHA256` 生成校验值。维护者完成 [Windows 11 验收](../TESTING.md#windows-11-手动验收) 后，核对最终说明、附件和校验值，再在 GitHub Releases 发布。 [libsodium 许可](https://github.com/jedisct1/libsodium/blob/master/LICENSE)
+v2.1.0 对应 `Journal-v2.1.0-windows-x64.zip`、`Journal-v2.1.0-windows-arm64.zip` 和 `SHA256SUMS.txt`。每个 ZIP 含对应的 `Journal.exe`、项目 `LICENSE` 和 `libsodium-LICENSE.txt`。自行打包时沿用该布局，并用 `Get-FileHash -Algorithm SHA256` 生成校验值。维护者完成 [Windows 11 验收](../TESTING.md#windows-11-手动验收) 后，核对最终说明、附件和校验值，再在 GitHub Releases 发布。 [libsodium 许可](https://github.com/jedisct1/libsodium/blob/master/LICENSE)
+
+本地沿用同一份打包逻辑。准备好同一提交的两个 EXE 和两份许可证，完成测试后在仓库根目录用 PowerShell 运行 `.\scripts\package.ps1`。脚本核对架构、文件版本和产品版本，在 release/ 下生成候选文件。请先移走该目录中需要保留的旧产物。该入口不会编译、上传或发布。

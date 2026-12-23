@@ -9,6 +9,12 @@ namespace ej {
 bool missing(DWORD error) noexcept {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
+std::wstring display_path(const Path& path) {
+    const auto& name = path.native();
+    if (name.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + name.substr(8);
+    if (name.starts_with(L"\\\\?\\")) return name.substr(4);
+    return name;
+}
 Path long_path(const Path& input) {
     const auto& raw = input.native();
     if (raw.starts_with(L"\\\\?\\")) return input;

@@ -25,6 +25,7 @@ void journal_tests(const Path&);
 void v11_tests(const Path&);
 void v2_codec_tests();
 void v2_tests(const Path&);
+void v21_tests(const Path&);
 void interrupt_migration(const Path&);
 void produce_interop_v2(const Path&);
 void consume_interop_v2(const Path&);

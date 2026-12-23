@@ -136,34 +136,7 @@ jobs:
       - name: Verify PE versions, package both architectures and compute SHA-256
         if: ${{ !github.event.deleted }}
         shell: pwsh
-        run: |
-          $outputDir = Join-Path $env:GITHUB_WORKSPACE 'release'
-          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-          $version = (Get-Item -LiteralPath 'dist/x64/Journal.exe').VersionInfo.ProductVersion
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version: $version" }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME does not match the executable version v$version."
-          }
-
-          $checksums = foreach ($arch in @('x64', 'arm64')) {
-            $exe = Get-Item -LiteralPath "dist/$arch/Journal.exe"
-            $info = $exe.VersionInfo
-            $fixedFile = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
-            $fixedProduct = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
-            if ($info.ProductVersion -cne $version -or $info.FileVersion -cne $version -or
-                $fixedFile -ne "$version.0" -or $fixedProduct -ne "$version.0") {
-              throw "Inconsistent PE versions in $($exe.FullName)."
-            }
-
-            $name = "Journal-v$version-windows-$arch.zip"
-            $zip = Join-Path $outputDir $name
-            $license = 'third_party/sodium/libsodium-LICENSE.txt'
-            Compress-Archive -LiteralPath @($exe.FullName, $license, 'LICENSE') -DestinationPath $zip -Force
-            $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$digest  $name"
-          }
-          $sums = Join-Path $outputDir 'SHA256SUMS.txt'
-          [IO.File]::WriteAllLines($sums, [string[]]($checksums | Sort-Object))
+        run: ./scripts/package.ps1
 
       - name: Upload candidate packages for maintainer review
         if: ${{ !github.event.deleted }}

@@ -53,11 +53,11 @@ function Compile-Units([string[]]$Names, [string]$OutDir, [string]$Cxx, [string[
 }
 $core = @('src/util/file.cpp', 'src/util/utf.cpp', 'src/util/config.cpp', 'src/crypto/crypto.cpp', 'src/crypto/key_store.cpp',
           'src/journal/block.cpp', 'src/journal/journal.cpp', 'src/journal/checkpoint.cpp', 'src/journal/v2.cpp',
-          'src/journal/staging.cpp', 'src/journal/migration.cpp')
-$uiSupport = @('src/gui/strings.cpp', 'src/gui/dialogs.cpp')
+          'src/journal/locations.cpp', 'src/journal/recycle.cpp', 'src/journal/staging.cpp', 'src/journal/migration.cpp')
+$uiSupport = @('src/gui/strings.cpp', 'src/gui/dialogs.cpp', 'src/gui/tools.cpp', 'src/gui/reading.cpp')
 $gui = @('src/main.cpp', 'src/gui/main_window.cpp')
 $tests = @('tests/main.cpp', 'tests/crypto_tests.cpp', 'tests/serialization_tests.cpp', 'tests/journal_tests.cpp', 'tests/v11_tests.cpp',
-           'tests/v2_codec_tests.cpp', 'tests/v2_tests.cpp')
+           'tests/v2_codec_tests.cpp', 'tests/v2_tests.cpp', 'tests/v21_tests.cpp')
 $architectures = if ($Target -eq 'all') { @('arm64','x64') } else { @($Target) }
 foreach ($arch in $architectures) {
     $cpu = if ($arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }

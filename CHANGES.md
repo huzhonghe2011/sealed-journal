@@ -1,5 +1,20 @@
 # Sealed Journal 版本变更
 
+## v2.1.0
+
+基线 28026a28823ec94599b9334ff63153fdec191644。应用与 PE 资源为 2.1.0，存档仍为 v1/v2。旧档无需转换。[交接与验收结果表](docs/HANDOFF-v2.1.0.md) · [Release 草稿](docs/releases/v2.1.0.md)
+
+| 入口 | 维护要点 |
+| --- | --- |
+| src/journal/checkpoint.cpp、locations.hpp/.cpp | 复用 DPAPI 与 history.lock。EJLC 格式 1 逐路径保护完整路径、协议、身份、打开代次和待清理标志。读取旧 EJLP，保留 EJPN 预留。先清正式绑定再清位置，拒绝冲突，不删除身份游标。 |
+| src/journal/recycle.hpp/.cpp、src/gui/tools.cpp | 以打开的日记为唯一目标。两次确认，复核卷、目录编号、身份、历史边界和本机记录。仅调用 ITransferSource::RecycleItem。回收项、返回状态和目录空缺均可确认才清理。失败单独重试，代次变化或路径复用时拒绝。 |
+| src/journal/journal.hpp/.cpp、commit.hpp | 只读副本和探测模式隔离本机状态。备份返回实际目标和源快照。保留 v1 独立公开扫描，新增文件配对结果。共用追加与刷盘边界，区分写前失败、写入不确定和已封存后记录更新失败。 |
+| src/gui/main_window.cpp、reading.hpp/.cpp | 解锁后整本验证，显示三项结果。标题和原始日历日期按页组合查询，锁定清除。写作区展示草稿与提交结果，不确定时防重复。 |
+| src/gui/dialogs.cpp、tools.hpp/.cpp、strings.hpp/.cpp、resources | 双语菜单、密码及草稿操作、只读副本、后台位置扫描。可滚动路径框、取消默认焦点和键盘筛选。src/util/file 提供共用路径显示。 |
+| tests/v21_tests.cpp、journal_tests.cpp、main.cpp、test.hpp | 增加双协议回归、DPAPI 清理故障、误回收防护、快照不变、分页、日期和提交异常。真实 Shell 与 GUI 仍待维护者验收。 |
+| build.ps1、scripts/package.ps1、.github/workflows/build-release.yml | 登记源码和测试，提取共用打包逻辑并检查两种机器类型。scripts/check_source.py 和 scripts/check_syntax.py 只做非构建检查。 |
+| README.md、README.en.md、SECURITY.md、docs/BUILD*.md、docs/protocol-v2.md、TESTING.md | 同步兼容、恢复、清理边界、构建、局限和实机操作清单。 |
+
 ## v2.0.0
 
 v1.2.0 已引入第二代主要功能。本次将软件发行号调整为 v2.0.0，涵盖「关于」、Windows 版本资源和发布包。既有 v1/v2 存档格式与兼容规则沿用，v1.2.0 的标签和发行记录保留。

@@ -13,3 +13,9 @@ policy.pending
 config.ini
 .journal-backup-*
 .sealed-pending-*
+
+/release/
+*.location
+*.identity
+*.checkpoint
+*.v2-checkpoint
